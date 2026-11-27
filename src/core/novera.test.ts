@@ -657,4 +657,162 @@ test('ProjectSchema preserves world workspace folders, binary assets, entry file
   ]);
 });
 
+import { AssetResourceCache, decodeBase64DataUrlSync } from './runtime/AssetResourceCache';
+import { InitializationScheduler } from './runtime/InitializationScheduler';
+
+test('InitializationScheduler handles fast path, priority ordering, time-slicing, and cancellation', async () => {
+  const scheduler = new InitializationScheduler({ sliceBudgetMs: 2 });
+
+  // Fast path completes synchronously with zero delay for small lists
+  const fastOut: number[] = [];
+  const fastOk = await scheduler.processInBatches(
+    [1, 2, 3],
+    (n) => fastOut.push(n * 2),
+    { fastThreshold: 10 },
+  );
+  assert.equal(fastOk, true);
+  assert.deepEqual(fastOut, [2, 4, 6]);
+
+  // Priority ordering: high -> normal -> low
+  const order: string[] = [];
+  const pLow = scheduler.schedule(() => {
+    order.push('low');
+  }, { priority: 'low' });
+  const pHigh = scheduler.schedule(() => {
+    order.push('high');
+  }, { priority: 'high' });
+  const pNormal = scheduler.schedule(() => {
+    order.push('normal');
+  }, { priority: 'normal' });
+  await Promise.all([pLow, pHigh, pNormal]);
+  assert.deepEqual(order, ['high', 'normal', 'low']);
+
+  // Cancellation aborts pending tasks cleanly via generation advance
+  let cancelledRan = false;
+  const pDropped = scheduler.schedule(() => {
+    cancelledRan = true;
+  });
+  scheduler.cancelPending();
+  await pDropped;
+  assert.equal(cancelledRan, false);
+
+  scheduler.dispose();
+});
+
+test('AssetResourceCache decodes base64 assets, hits cache across runs, and evicts stale entries', async () => {
+  const decoded = decodeBase64DataUrlSync('data:model/gltf-binary;base64,Z2xURg==');
+  assert.ok(decoded);
+  assert.equal(decoded.mimeType, 'model/gltf-binary');
+  assert.equal(new TextDecoder().decode(decoded.bytes), 'glTF');
+
+  const cache = new AssetResourceCache();
+  let ws = createEmptyWorkspace();
+  const addRes = createWorkspaceFile(ws, 'models/box.glb', {
+    content: 'data:model/gltf-binary;base64,Z2xURg==',
+    encoding: 'dataUrl',
+    mimeType: 'model/gltf-binary',
+    size: 4,
+  });
+  assert.equal(addRes.ok, true);
+  if (!addRes.ok) return;
+  ws = addRes.workspace;
+
+  const first = await cache.prepareWorkspaceAssets(ws);
+  assert.equal(first.cacheMisses, 1);
+  assert.equal(first.cacheHits, 0);
+  assert.ok(first.assetUrlMap['models/box.glb']);
+
+  // Second prepare with unchanged workspace must hit cache without re-decoding
+  const second = await cache.prepareWorkspaceAssets(ws);
+  assert.equal(second.cacheMisses, 0);
+  assert.equal(second.cacheHits, 1);
+  assert.equal(second.assetUrlMap['models/box.glb'], first.assetUrlMap['models/box.glb']);
+
+  // Modifying asset invalidates and re-prepares; deleting evicts from cache
+  ws = updateWorkspaceFileContent(ws, 'models/box.glb', 'data:model/gltf-binary;base64,Z2xURjI=');
+  const third = await cache.prepareWorkspaceAssets(ws);
+  assert.equal(third.cacheMisses, 1);
+
+  ws = deleteWorkspaceEntry(ws, 'models/box.glb');
+  await cache.prepareWorkspaceAssets(ws);
+  assert.equal(cache.getStats().cachedAssets, 0);
+
+  cache.dispose();
+});
+
+test('SpatialOptimizer rebuildIncremental preserves THREE.LOD children and performs sub-pixel culling', async () => {
+  const scheduler = new InitializationScheduler({ sliceBudgetMs: 3 });
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 5000);
+  camera.position.set(0, 0, 100);
+  camera.lookAt(0, 0, 0);
+  camera.updateMatrixWorld();
+
+  const opt = new SpatialOptimizer(scene, scheduler);
+
+  // Create 100 identical static meshes (triggers incremental time-sliced path >= 80)
+  const geo = new THREE.BoxGeometry(1, 1, 1);
+  const mat = new THREE.MeshBasicMaterial({ color: 0x22c55e });
+  for (let i = 0; i < 100; i++) {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set((i % 10) * 2, 0, Math.floor(i / 10) * 2);
+    scene.add(m);
+  }
+
+  // Add a THREE.LOD node whose detail meshes must NEVER be merged into static batches
+  const lod = new THREE.LOD();
+  const lodMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
+  for (let i = 0; i < 6; i++) {
+    lod.addLevel(new THREE.Mesh(geo, lodMat), i * 25);
+  }
+  scene.add(lod);
+
+  // Add a tiny distant group (4 meshes inside a unit cluster far away) for sub-pixel culling
+  const tinyGroup = new THREE.Group();
+  tinyGroup.position.set(0, 0, -2500);
+  const tinyGeo = new THREE.BoxGeometry(0.1, 0.1, 0.1);
+  const tinyMatA = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
+  const tinyMatB = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+  for (let i = 0; i < 4; i++) {
+    const tm = new THREE.Mesh(tinyGeo, i < 2 ? tinyMatA : tinyMatB);
+    tm.position.set(i * 0.05, 0, 0);
+    tinyGroup.add(tm);
+  }
+  scene.add(tinyGroup);
+
+  await opt.rebuildIncremental();
+  const stats = opt.getStats();
+  assert.equal(stats.lodCount, 1);
+  assert.equal(stats.instancedProxies, 1);
+  assert.equal(stats.batchedSourceMeshes, 100);
+
+  // Tiny distant group is sub-pixel (< 0.45px radius at z=-2500) so preRender culls it and postRender restores it
+  opt.preRender(camera, true, true, 720);
+  assert.equal(tinyGroup.visible, false);
+  assert.ok(opt.getStats().culledGroups >= 1);
+  opt.postRender();
+  assert.equal(tinyGroup.visible, true);
+
+  opt.dispose();
+  scheduler.dispose();
+});
+
+test('PerformanceMonitor tracks startup timings, activeObjects, and GPU memory estimates', () => {
+  const mon = new PerformanceMonitor(false, false, 1);
+  mon.setStartupMetrics({
+    worldInitMs: 14.5,
+    assetPrepMs: 3.2,
+    activeObjects: 120,
+    gpuMemoryEstimateBytes: 2_097_152,
+    schedulerPendingTasks: 0,
+  });
+  const diag = mon.getDiagnostics();
+  assert.equal(diag.worldInitMs, 14.5);
+  assert.equal(diag.assetPrepMs, 3.2);
+  assert.equal(diag.activeObjects, 120);
+  assert.equal(diag.gpuMemoryEstimateBytes, 2_097_152);
+  assert.equal(diag.schedulerPendingTasks, 0);
+});
+
+
 

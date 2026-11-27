@@ -30,6 +30,11 @@ export interface PerformanceDiagnostics {
   batchedSourceMeshes: number;
   culledGroups: number;
   shadowMapSkipped: boolean;
+  activeObjects: number;
+  worldInitMs: number;
+  assetPrepMs: number;
+  gpuMemoryEstimateBytes: number;
+  schedulerPendingTasks: number;
 }
 
 export interface AdaptiveResolutionConfig {
@@ -170,6 +175,11 @@ export class PerformanceMonitor {
   private batchedSourceMeshes = 0;
   private culledGroups = 0;
   private shadowMapSkipped = false;
+  private activeObjects = 0;
+  private worldInitMs = 0;
+  private assetPrepMs = 0;
+  private gpuMemoryEstimateBytes = 0;
+  private schedulerPendingTasks = 0;
 
   readonly isSoftwareGl: boolean;
   readonly isMobile: boolean;
@@ -183,6 +193,24 @@ export class PerformanceMonitor {
 
   setPixelRatio(dpr: number): void {
     this.pixelRatio = dpr;
+  }
+
+  setStartupMetrics(metrics: {
+    worldInitMs?: number;
+    assetPrepMs?: number;
+    activeObjects?: number;
+    gpuMemoryEstimateBytes?: number;
+    schedulerPendingTasks?: number;
+  }): void {
+    if (metrics.worldInitMs !== undefined) this.worldInitMs = metrics.worldInitMs;
+    if (metrics.assetPrepMs !== undefined) this.assetPrepMs = metrics.assetPrepMs;
+    if (metrics.activeObjects !== undefined) this.activeObjects = metrics.activeObjects;
+    if (metrics.gpuMemoryEstimateBytes !== undefined) {
+      this.gpuMemoryEstimateBytes = metrics.gpuMemoryEstimateBytes;
+    }
+    if (metrics.schedulerPendingTasks !== undefined) {
+      this.schedulerPendingTasks = metrics.schedulerPendingTasks;
+    }
   }
 
   recordFrame(params: {
@@ -202,6 +230,9 @@ export class PerformanceMonitor {
     culledGroups: number;
     shadowMapSkipped: boolean;
     continuous: boolean;
+    activeObjects?: number;
+    gpuMemoryEstimateBytes?: number;
+    schedulerPendingTasks?: number;
   }): number | null {
     let intervalMs: number | null = null;
     if (this.lastRenderStartMs > 0) {
@@ -235,6 +266,13 @@ export class PerformanceMonitor {
     this.batchedSourceMeshes = params.batchedSourceMeshes;
     this.culledGroups = params.culledGroups;
     this.shadowMapSkipped = params.shadowMapSkipped;
+    if (params.activeObjects !== undefined) this.activeObjects = params.activeObjects;
+    if (params.gpuMemoryEstimateBytes !== undefined) {
+      this.gpuMemoryEstimateBytes = params.gpuMemoryEstimateBytes;
+    }
+    if (params.schedulerPendingTasks !== undefined) {
+      this.schedulerPendingTasks = params.schedulerPendingTasks;
+    }
 
     return intervalMs;
   }
@@ -291,6 +329,11 @@ export class PerformanceMonitor {
       batchedSourceMeshes: this.batchedSourceMeshes,
       culledGroups: this.culledGroups,
       shadowMapSkipped: this.shadowMapSkipped,
+      activeObjects: this.activeObjects,
+      worldInitMs: this.worldInitMs,
+      assetPrepMs: this.assetPrepMs,
+      gpuMemoryEstimateBytes: this.gpuMemoryEstimateBytes,
+      schedulerPendingTasks: this.schedulerPendingTasks,
     };
   }
 

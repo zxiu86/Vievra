@@ -73,7 +73,15 @@ export class ProjectStorage {
         });
       };
 
-      if (normalized.sceneObjects.length <= 25) {
+      let approxWorkspaceChars = 0;
+      for (const entry of Object.values(normalized.workspace.entries)) {
+        if (entry.type === 'file' && entry.content) {
+          approxWorkspaceChars += entry.content.length;
+          if (approxWorkspaceChars > 400_000) break;
+        }
+      }
+
+      if (normalized.sceneObjects.length <= 25 && approxWorkspaceChars <= 400_000) {
         const serialized = JSON.stringify(normalized);
         if (serialized.length <= 512_000) {
           localStorage.setItem(AUTOSAVE_LS_KEY, serialized);

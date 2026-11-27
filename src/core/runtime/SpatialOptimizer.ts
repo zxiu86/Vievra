@@ -1,18 +1,23 @@
 import * as THREE from 'three';
+import type { InitializationScheduler } from './InitializationScheduler';
 
-const CELL_SIZE = 64;
-const MIN_INSTANCED_BATCH = 6;
-const MIN_BATCHED_MESH = 6;
+const CELL_SIZE = 96;
+const MIN_INSTANCED_BATCH = 4;
+const INSTANCED_DIRECT_THRESHOLD = 16;
+const MIN_BATCHED_MESH = 4;
 const MAX_BATCH_VERTICES = 65536;
 const MAX_BATCH_INDICES = 196608;
 const MAX_BATCH_INSTANCES = 512;
-const MIN_GROUP_DESCENDANTS_FOR_CULL = 12;
+const MIN_GROUP_DESCENDANTS_FOR_CULL = 4;
+const INCREMENTAL_SCAN_THRESHOLD = 80;
+const SUBPIXEL_CULL_RADIUS_PX = 0.45;
 
 // Pre-allocated scratch objects (zero per-frame GC pressure)
 const _projScreenMatrix = new THREE.Matrix4();
 const _frustum = new THREE.Frustum();
 const _box3 = new THREE.Box3();
 const _vec3 = new THREE.Vector3();
+const _sphere = new THREE.Sphere();
 
 interface TrackedSourceMesh {
   mesh: THREE.Mesh;
@@ -24,6 +29,8 @@ interface TrackedSourceMesh {
 interface ProxyBatch {
   kind: 'instanced' | 'batched';
   proxy: THREE.InstancedMesh | THREE.BatchedMesh;
+  worldBox: THREE.Box3;
+  boundingSphere: THREE.Sphere;
   sources: TrackedSourceMesh[];
   invalidated: boolean;
 }
@@ -31,6 +38,7 @@ interface ProxyBatch {
 interface CullableGroupEntry {
   group: THREE.Group;
   worldBox: THREE.Box3;
+  boundingSphere: THREE.Sphere;
   matrixSnapshot: Float32Array;
   descendantCount: number;
 }
@@ -41,6 +49,7 @@ export interface SpatialOptimizerStats {
   batchedSourceMeshes: number;
   culledGroups: number;
   cellCount: number;
+  lodCount: number;
 }
 
 function matricesEqual(a: ArrayLike<number>, b: ArrayLike<number>): boolean {
@@ -54,7 +63,6 @@ function getGeometryAttributeSignature(geo: THREE.BufferGeometry): string | null
   const pos = geo.attributes.position;
   if (!pos) return null;
   const attrs = Object.keys(geo.attributes).sort();
-  // Ensure every attribute is a regular BufferAttribute (not InterleavedBufferAttribute)
   for (const name of attrs) {
     const attr = geo.attributes[name];
     if (!attr || ('isInterleavedBufferAttribute' in attr && attr.isInterleavedBufferAttribute)) {
@@ -103,34 +111,58 @@ function getCellKey(x: number, y: number, z: number): string {
   return `${cx},${cy},${cz}`;
 }
 
+function countSceneNodes(root: THREE.Scene, limit = 120): number {
+  let count = 0;
+  const stack: THREE.Object3D[] = [];
+  for (let i = root.children.length - 1; i >= 0; i--) {
+    const c = root.children[i];
+    if (!c.userData?.__noveraCoreHelper) stack.push(c);
+  }
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    count++;
+    if (count >= limit) return count;
+    for (let i = node.children.length - 1; i >= 0; i--) {
+      if (!node.children[i].userData?.__noveraCoreHelper) {
+        stack.push(node.children[i]);
+      }
+    }
+  }
+  return count;
+}
+
 /**
- * Core-owned spatial partitioning, hierarchical group frustum culling,
- * and non-destructive static InstancedMesh / BatchedMesh proxy batching.
+ * Core-owned spatial partitioning, hierarchical & cell frustum culling,
+ * LOD preservation, screen-space relevance culling, and non-destructive
+ * static InstancedMesh / BatchedMesh proxy batching.
  *
  * Guarantees:
- * - Never modifies extension source code, geometries, materials, or lights.
- * - Keeps original meshes intact in `scene`; proxy meshes are attached only
- *   during `renderer.render()` and tagged `__noveraCoreHelper = true`.
- * - Automatically detects any transform/material/visibility mutation and
- *   excludes dynamic objects from static batching.
+ * - Never modifies extension or world source code, geometries, materials, or lights.
+ * - Never flattens or overrides `THREE.LOD` nodes or their detail children.
+ * - Heavy scene rebuilds run incrementally via `InitializationScheduler` without freezing UI.
  */
 export class SpatialOptimizer {
   private scene: THREE.Scene;
+  private scheduler: InitializationScheduler | null;
   private proxyGroup: THREE.Group;
   private batches: ProxyBatch[] = [];
   private cullableGroups: CullableGroupEntry[] = [];
+  private lodNodes: THREE.LOD[] = [];
   private spatialCells = new Map<string, number>();
   private dynamicExcluded = new Set<string>();
 
   private dirty = false;
   private rebuildTimerId: ReturnType<typeof setTimeout> | null = null;
+  private rebuildSeq = 0;
+  private disposed = false;
 
   // Per-frame temporary visibility overrides restored immediately in postRender()
   private temporarilyHidden: THREE.Object3D[] = [];
   private lastCulledGroups = 0;
 
-  constructor(scene: THREE.Scene) {
+  constructor(scene: THREE.Scene, scheduler: InitializationScheduler | null = null) {
     this.scene = scene;
+    this.scheduler = scheduler;
     this.proxyGroup = new THREE.Group();
     this.proxyGroup.name = '__NoveraSpatialProxyGroup';
     this.proxyGroup.userData.__noveraCoreHelper = true;
@@ -142,12 +174,33 @@ export class SpatialOptimizer {
     this.dirty = true;
   }
 
-  scheduleRebuild(delayMs = 80): void {
+  scheduleRebuild(delayMs = 45): void {
+    if (this.disposed) return;
     this.dirty = true;
+    if (delayMs <= 0) {
+      if (this.rebuildTimerId !== null) {
+        globalThis.clearTimeout(this.rebuildTimerId);
+        this.rebuildTimerId = null;
+      }
+      queueMicrotask(() => {
+        if (this.disposed || !this.dirty) return;
+        const nodeCount = countSceneNodes(this.scene, INCREMENTAL_SCAN_THRESHOLD);
+        if (this.scheduler && nodeCount >= INCREMENTAL_SCAN_THRESHOLD) {
+          void this.rebuildIncremental();
+        } else {
+          this.rebuild();
+        }
+      });
+      return;
+    }
     if (this.rebuildTimerId !== null) return;
     this.rebuildTimerId = globalThis.setTimeout(() => {
       this.rebuildTimerId = null;
-      if (this.dirty) {
+      if (this.disposed || !this.dirty) return;
+      const nodeCount = countSceneNodes(this.scene, INCREMENTAL_SCAN_THRESHOLD);
+      if (this.scheduler && nodeCount >= INCREMENTAL_SCAN_THRESHOLD) {
+        void this.rebuildIncremental();
+      } else {
         this.rebuild();
       }
     }, delayMs);
@@ -158,17 +211,18 @@ export class SpatialOptimizer {
   }
 
   rebuild(): void {
+    if (this.disposed) return;
+    this.rebuildSeq++;
     this.dirty = false;
     this.disposeBatches();
     this.cullableGroups = [];
+    this.lodNodes = [];
     this.spatialCells.clear();
 
-    // Update world matrices once for clean bounds & cell assignment
     this.scene.updateMatrixWorld(true);
 
     const eligibleByCellAndGeo = new Map<string, THREE.Mesh[]>();
 
-    // Collect cullable groups and static batch candidates
     for (const rootChild of this.scene.children) {
       if (rootChild.userData?.__noveraCoreHelper) continue;
       this.scanSubtree(rootChild, eligibleByCellAndGeo);
@@ -177,60 +231,330 @@ export class SpatialOptimizer {
     const leftoversByCellAndMat = new Map<string, THREE.Mesh[]>();
 
     for (const [geoKey, meshes] of eligibleByCellAndGeo.entries()) {
-      if (meshes.length >= MIN_INSTANCED_BATCH) {
-        const first = meshes[0];
-        const instMesh = new THREE.InstancedMesh(first.geometry, first.material, meshes.length);
-        instMesh.userData.__noveraCoreHelper = true;
-        instMesh.castShadow = first.castShadow;
-        instMesh.receiveShadow = first.receiveShadow;
-        instMesh.renderOrder = first.renderOrder;
-        instMesh.frustumCulled = true;
-
-        const sources: TrackedSourceMesh[] = new Array(meshes.length);
-        for (let i = 0; i < meshes.length; i++) {
-          const m = meshes[i];
-          instMesh.setMatrixAt(i, m.matrixWorld);
-          sources[i] = {
-            mesh: m,
-            matrixSnapshot: new Float32Array(m.matrixWorld.elements),
-            expectedMaterial: first.material as THREE.Material,
-            expectedGeometry: first.geometry,
-          };
-        }
-        instMesh.instanceMatrix.needsUpdate = true;
-        instMesh.computeBoundingBox();
-        instMesh.computeBoundingSphere();
-
-        this.proxyGroup.add(instMesh);
-        this.batches.push({
-          kind: 'instanced',
-          proxy: instMesh,
-          sources,
-          invalidated: false,
-        });
+      if (meshes.length >= INSTANCED_DIRECT_THRESHOLD) {
+        this.buildInstancedProxy(meshes);
       } else {
-        // Group leftovers by spatial cell + material + shadow/render state for BatchedMesh
-        const pipeIdx = geoKey.indexOf('|');
-        const cellKey = geoKey.slice(0, pipeIdx);
-        for (const m of meshes) {
-          const sig = getGeometryAttributeSignature(m.geometry);
-          if (!sig) continue;
-          const mat = m.material as THREE.Material;
-          const matKey = `${cellKey}|${mat.uuid}|${m.castShadow ? 1 : 0}|${m.receiveShadow ? 1 : 0}|${m.renderOrder}|${sig}`;
-          let arr = leftoversByCellAndMat.get(matKey);
-          if (!arr) {
-            arr = [];
-            leftoversByCellAndMat.set(matKey, arr);
-          }
-          arr.push(m);
-        }
+        this.collectBatchedLeftovers(geoKey, meshes, leftoversByCellAndMat);
       }
     }
 
     for (const meshes of leftoversByCellAndMat.values()) {
-      if (meshes.length < MIN_BATCHED_MESH) continue;
-      this.createBatchedMeshChunks(meshes);
+      this.buildLeftoverGroup(meshes);
     }
+  }
+
+  /**
+   * Time-sliced incremental rebuild for large scenes using `InitializationScheduler`.
+   * Aborts gracefully if superseded by a newer rebuild or `dispose()`.
+   */
+  async rebuildIncremental(): Promise<void> {
+    if (this.disposed) return;
+    if (!this.scheduler) {
+      this.rebuild();
+      return;
+    }
+
+    const mySeq = ++this.rebuildSeq;
+    const schedGen = this.scheduler.getGeneration();
+    this.dirty = false;
+    const stale = () =>
+      this.disposed || mySeq !== this.rebuildSeq || schedGen !== this.scheduler?.getGeneration();
+
+    this.scene.updateMatrixWorld(true);
+
+    // Flatten non-helper nodes post-order so group subtree counts work iteratively
+    const orderedNodes: THREE.Object3D[] = [];
+    const stack: Array<{ node: THREE.Object3D; visited: boolean }> = [];
+    for (let i = this.scene.children.length - 1; i >= 0; i--) {
+      const child = this.scene.children[i];
+      if (!child.userData?.__noveraCoreHelper) {
+        stack.push({ node: child, visited: false });
+      }
+    }
+
+    while (stack.length > 0) {
+      const top = stack.pop()!;
+      const anyNode = top.node as THREE.Object3D & {
+        isLight?: boolean;
+        isCamera?: boolean;
+        isSkinnedMesh?: boolean;
+        isLOD?: boolean;
+      };
+      if (top.node.userData?.__noveraCoreHelper) continue;
+      if (anyNode.isLOD) {
+        orderedNodes.push(top.node);
+        continue;
+      }
+      if (anyNode.isLight || anyNode.isCamera || anyNode.isSkinnedMesh) {
+        orderedNodes.push(top.node);
+        continue;
+      }
+      if (top.visited || top.node.children.length === 0) {
+        orderedNodes.push(top.node);
+      } else {
+        stack.push({ node: top.node, visited: true });
+        for (let i = top.node.children.length - 1; i >= 0; i--) {
+          const c = top.node.children[i];
+          if (!c.userData?.__noveraCoreHelper) {
+            stack.push({ node: c, visited: false });
+          }
+        }
+      }
+    }
+
+    if (stale()) return;
+
+    const nextBatches: ProxyBatch[] = [];
+    const nextCullableGroups: CullableGroupEntry[] = [];
+    const nextLodNodes: THREE.LOD[] = [];
+    const nextSpatialCells = new Map<string, number>();
+    const eligibleByCellAndGeo = new Map<string, THREE.Mesh[]>();
+    const subtreeStats = new Map<THREE.Object3D, { meshCount: number; hasDynamicOrLight: boolean }>();
+
+    const scanOk = await this.scheduler.processInBatches(
+      orderedNodes,
+      (node) => {
+        const anyNode = node as THREE.Object3D & {
+          isLight?: boolean;
+          isCamera?: boolean;
+          isSkinnedMesh?: boolean;
+          isMesh?: boolean;
+          isLOD?: boolean;
+        };
+
+        if (anyNode.isLOD) {
+          nextLodNodes.push(node as THREE.LOD);
+          subtreeStats.set(node, { meshCount: 0, hasDynamicOrLight: true });
+          return;
+        }
+        if (anyNode.isLight || anyNode.isCamera || anyNode.isSkinnedMesh) {
+          subtreeStats.set(node, { meshCount: 0, hasDynamicOrLight: true });
+          return;
+        }
+
+        let meshCount = 0;
+        let hasDynamicOrLight = false;
+
+        if (anyNode.isMesh) {
+          const mesh = node as THREE.Mesh;
+          meshCount = 1;
+          if (mesh.geometry) {
+            if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+            if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
+          }
+          if (
+            !this.dynamicExcluded.has(mesh.uuid) &&
+            hasVisibleAncestorChain(mesh) &&
+            isMeshEligibleForStaticBatch(mesh)
+          ) {
+            _vec3.setFromMatrixPosition(mesh.matrixWorld);
+            const cellKey = getCellKey(_vec3.x, _vec3.y, _vec3.z);
+            nextSpatialCells.set(cellKey, (nextSpatialCells.get(cellKey) ?? 0) + 1);
+
+            const mat = mesh.material as THREE.Material;
+            const geoKey = `${cellKey}|${mesh.geometry.uuid}|${mat.uuid}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}|${mesh.renderOrder}`;
+            let list = eligibleByCellAndGeo.get(geoKey);
+            if (!list) {
+              list = [];
+              eligibleByCellAndGeo.set(geoKey, list);
+            }
+            list.push(mesh);
+          }
+        }
+
+        for (const child of node.children) {
+          const st = subtreeStats.get(child);
+          if (st) {
+            meshCount += st.meshCount;
+            if (st.hasDynamicOrLight) hasDynamicOrLight = true;
+            subtreeStats.delete(child);
+          }
+        }
+
+        if (
+          (node as THREE.Group).isGroup &&
+          node.visible &&
+          !hasDynamicOrLight &&
+          meshCount >= MIN_GROUP_DESCENDANTS_FOR_CULL
+        ) {
+          _box3.setFromObject(node);
+          if (!_box3.isEmpty()) {
+            const worldBox = _box3.clone();
+            const boundingSphere = worldBox.getBoundingSphere(new THREE.Sphere());
+            nextCullableGroups.push({
+              group: node as THREE.Group,
+              worldBox,
+              boundingSphere,
+              matrixSnapshot: new Float32Array(node.matrixWorld.elements),
+              descendantCount: meshCount,
+            });
+          }
+        }
+
+        subtreeStats.set(node, { meshCount, hasDynamicOrLight });
+      },
+      {
+        fastThreshold: INCREMENTAL_SCAN_THRESHOLD,
+        minBatchSize: 64,
+        priority: 'normal',
+        label: 'spatial-scan',
+        generation: schedGen,
+      },
+    );
+
+    if (!scanOk || stale()) return;
+
+    const leftoversByCellAndMat = new Map<string, THREE.Mesh[]>();
+    const geoEntries = Array.from(eligibleByCellAndGeo.entries());
+
+    const instOk = await this.scheduler.processInBatches(
+      geoEntries,
+      ([geoKey, meshes]) => {
+        if (meshes.length >= INSTANCED_DIRECT_THRESHOLD) {
+          const batch = this.createInstancedProxyEntry(meshes);
+          if (batch) nextBatches.push(batch);
+        } else {
+          this.collectBatchedLeftovers(geoKey, meshes, leftoversByCellAndMat);
+        }
+      },
+      {
+        fastThreshold: 64,
+        minBatchSize: 16,
+        priority: 'normal',
+        label: 'spatial-instancing',
+        generation: schedGen,
+      },
+    );
+
+    if (!instOk || stale()) {
+      for (const b of nextBatches) b.proxy.dispose();
+      return;
+    }
+
+    const leftoverGroups = Array.from(leftoversByCellAndMat.values()).filter(
+      (m) => m.length >= MIN_BATCHED_MESH,
+    );
+
+    const batchOk = await this.scheduler.processInBatches(
+      leftoverGroups,
+      (meshes) => {
+        this.buildLeftoverGroup(meshes, nextBatches);
+      },
+      {
+        fastThreshold: 16,
+        minBatchSize: 4,
+        priority: 'low',
+        label: 'spatial-batching',
+        generation: schedGen,
+      },
+    );
+
+    if (!batchOk || stale()) {
+      for (const b of nextBatches) b.proxy.dispose();
+      return;
+    }
+
+    // Atomic commit of newly constructed proxies & spatial cells
+    this.disposeBatches();
+    this.cullableGroups = nextCullableGroups;
+    this.lodNodes = nextLodNodes;
+    this.spatialCells = nextSpatialCells;
+    for (const b of nextBatches) {
+      this.proxyGroup.add(b.proxy);
+      this.batches.push(b);
+    }
+  }
+
+  private collectBatchedLeftovers(
+    geoKey: string,
+    meshes: THREE.Mesh[],
+    leftoversByCellAndMat: Map<string, THREE.Mesh[]>,
+  ): void {
+    const pipeIdx = geoKey.indexOf('|');
+    const cellKey = geoKey.slice(0, pipeIdx);
+    for (const m of meshes) {
+      const sig = getGeometryAttributeSignature(m.geometry);
+      if (!sig) continue;
+      const mat = m.material as THREE.Material;
+      const matKey = `${cellKey}|${mat.uuid}|${m.castShadow ? 1 : 0}|${m.receiveShadow ? 1 : 0}|${m.renderOrder}|${sig}`;
+      let arr = leftoversByCellAndMat.get(matKey);
+      if (!arr) {
+        arr = [];
+        leftoversByCellAndMat.set(matKey, arr);
+      }
+      arr.push(m);
+    }
+  }
+
+  private buildLeftoverGroup(meshes: THREE.Mesh[], targetList?: ProxyBatch[]): void {
+    if (meshes.length < MIN_BATCHED_MESH) return;
+    const firstGeo = meshes[0].geometry;
+    let singleGeometry = true;
+    for (let i = 1; i < meshes.length; i++) {
+      if (meshes[i].geometry !== firstGeo) {
+        singleGeometry = false;
+        break;
+      }
+    }
+    if (singleGeometry && meshes.length >= MIN_INSTANCED_BATCH) {
+      const entry = this.createInstancedProxyEntry(meshes);
+      if (!entry) return;
+      if (targetList) {
+        targetList.push(entry);
+      } else {
+        this.proxyGroup.add(entry.proxy);
+        this.batches.push(entry);
+      }
+      return;
+    }
+    this.createBatchedMeshChunks(meshes, targetList);
+  }
+
+  private createInstancedProxyEntry(meshes: THREE.Mesh[]): ProxyBatch | null {
+    if (meshes.length < MIN_INSTANCED_BATCH) return null;
+    const first = meshes[0];
+    const instMesh = new THREE.InstancedMesh(first.geometry, first.material, meshes.length);
+    instMesh.userData.__noveraCoreHelper = true;
+    instMesh.castShadow = first.castShadow;
+    instMesh.receiveShadow = first.receiveShadow;
+    instMesh.renderOrder = first.renderOrder;
+    instMesh.frustumCulled = true;
+
+    const sources: TrackedSourceMesh[] = new Array(meshes.length);
+    for (let i = 0; i < meshes.length; i++) {
+      const m = meshes[i];
+      instMesh.setMatrixAt(i, m.matrixWorld);
+      sources[i] = {
+        mesh: m,
+        matrixSnapshot: new Float32Array(m.matrixWorld.elements),
+        expectedMaterial: first.material as THREE.Material,
+        expectedGeometry: first.geometry,
+      };
+    }
+    instMesh.instanceMatrix.needsUpdate = true;
+    instMesh.computeBoundingBox();
+    instMesh.computeBoundingSphere();
+
+    const worldBox = instMesh.boundingBox ? instMesh.boundingBox.clone() : new THREE.Box3();
+    const boundingSphere = instMesh.boundingSphere
+      ? instMesh.boundingSphere.clone()
+      : worldBox.getBoundingSphere(new THREE.Sphere());
+
+    return {
+      kind: 'instanced',
+      proxy: instMesh,
+      worldBox,
+      boundingSphere,
+      sources,
+      invalidated: false,
+    };
+  }
+
+  private buildInstancedProxy(meshes: THREE.Mesh[]): void {
+    const entry = this.createInstancedProxyEntry(meshes);
+    if (!entry) return;
+    this.proxyGroup.add(entry.proxy);
+    this.batches.push(entry);
   }
 
   private scanSubtree(
@@ -246,8 +570,14 @@ export class SpatialOptimizer {
       isCamera?: boolean;
       isSkinnedMesh?: boolean;
       isMesh?: boolean;
-      isInstancedMesh?: boolean;
+      isLOD?: boolean;
     };
+
+    // Never merge or batch children inside a THREE.LOD node — preserve native LOD switching
+    if (anyNode.isLOD) {
+      this.lodNodes.push(node as THREE.LOD);
+      return { meshCount: 0, hasDynamicOrLight: true };
+    }
 
     if (anyNode.isLight || anyNode.isCamera || anyNode.isSkinnedMesh) {
       return { meshCount: 0, hasDynamicOrLight: true };
@@ -299,9 +629,12 @@ export class SpatialOptimizer {
     ) {
       _box3.setFromObject(node);
       if (!_box3.isEmpty()) {
+        const worldBox = _box3.clone();
+        const boundingSphere = worldBox.getBoundingSphere(new THREE.Sphere());
         this.cullableGroups.push({
           group: node as THREE.Group,
-          worldBox: _box3.clone(),
+          worldBox,
+          boundingSphere,
           matrixSnapshot: new Float32Array(node.matrixWorld.elements),
           descendantCount: meshCount,
         });
@@ -311,7 +644,10 @@ export class SpatialOptimizer {
     return { meshCount, hasDynamicOrLight };
   }
 
-  private createBatchedMeshChunks(meshes: THREE.Mesh[]): void {
+  private createBatchedMeshChunks(
+    meshes: THREE.Mesh[],
+    targetList?: ProxyBatch[],
+  ): void {
     let idx = 0;
     while (idx < meshes.length) {
       const chunk: THREE.Mesh[] = [];
@@ -380,13 +716,27 @@ export class SpatialOptimizer {
 
         batched.computeBoundingBox();
         batched.computeBoundingSphere();
-        this.proxyGroup.add(batched);
-        this.batches.push({
+
+        const worldBox = batched.boundingBox ? batched.boundingBox.clone() : new THREE.Box3();
+        const boundingSphere = batched.boundingSphere
+          ? batched.boundingSphere.clone()
+          : worldBox.getBoundingSphere(new THREE.Sphere());
+
+        const batchEntry: ProxyBatch = {
           kind: 'batched',
           proxy: batched,
+          worldBox,
+          boundingSphere,
           sources,
           invalidated: false,
-        });
+        };
+
+        if (targetList) {
+          targetList.push(batchEntry);
+        } else {
+          this.proxyGroup.add(batched);
+          this.batches.push(batchEntry);
+        }
       } catch {
         // Incompatible custom BufferGeometry layout; gracefully skip batching for this chunk
       }
@@ -394,10 +744,16 @@ export class SpatialOptimizer {
   }
 
   /**
-   * Prepare hierarchical group frustum culling and proxy batches for `renderer.render()`.
+   * Prepare hierarchical group frustum culling, screen-space sub-pixel culling,
+   * and proxy batches for `renderer.render()`.
    * Always pair with `postRender()` in a `try { ... } finally { ... }` block.
    */
-  preRender(camera: THREE.Camera, allowBatching = true, allowGroupFrustumCull = true): void {
+  preRender(
+    camera: THREE.Camera,
+    allowBatching = true,
+    allowGroupFrustumCull = true,
+    viewportHeightPx = 720,
+  ): void {
     this.temporarilyHidden.length = 0;
     this.lastCulledGroups = 0;
 
@@ -405,18 +761,37 @@ export class SpatialOptimizer {
       this.scheduleRebuild(50);
     }
 
-    // 1. Hierarchical group frustum culling (reduces Three.js scene traversal on large worlds)
-    if (allowGroupFrustumCull && this.cullableGroups.length > 0) {
+    const perspCam = (camera as THREE.PerspectiveCamera).isPerspectiveCamera
+      ? (camera as THREE.PerspectiveCamera)
+      : null;
+    const tanHalfFov = perspCam ? Math.tan((perspCam.fov * Math.PI) / 360) : 0;
+
+    if (allowGroupFrustumCull || this.batches.length > 0) {
       camera.updateMatrixWorld();
       _projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
       _frustum.setFromProjectionMatrix(_projScreenMatrix);
+    }
 
+    // 1. Hierarchical group frustum & sub-pixel relevance culling
+    if (allowGroupFrustumCull && this.cullableGroups.length > 0) {
       for (let i = 0; i < this.cullableGroups.length; i++) {
         const entry = this.cullableGroups[i];
         if (!entry.group.visible || !entry.group.parent) continue;
-        // Skip culling if group moved since bounds were computed
         if (!matricesEqual(entry.group.matrixWorld.elements, entry.matrixSnapshot)) continue;
-        if (!_frustum.intersectsBox(entry.worldBox)) {
+
+        let culled = !_frustum.intersectsBox(entry.worldBox);
+        if (!culled && perspCam && tanHalfFov > 0 && entry.boundingSphere.radius > 0) {
+          const dist = camera.position.distanceTo(entry.boundingSphere.center);
+          if (dist > entry.boundingSphere.radius * 4) {
+            const screenRadiusPx =
+              (entry.boundingSphere.radius / (dist * tanHalfFov)) * (viewportHeightPx * 0.5);
+            if (screenRadiusPx < SUBPIXEL_CULL_RADIUS_PX) {
+              culled = true;
+            }
+          }
+        }
+
+        if (culled) {
           entry.group.visible = false;
           this.temporarilyHidden.push(entry.group);
           this.lastCulledGroups++;
@@ -462,8 +837,28 @@ export class SpatialOptimizer {
         continue;
       }
 
-      batch.proxy.visible = true;
-      activeBatchCount++;
+      // Skip proxy draw altogether if entire batch cell is outside frustum or sub-pixel
+      let proxyVisible = true;
+      if (allowGroupFrustumCull && !batch.worldBox.isEmpty()) {
+        if (!_frustum.intersectsBox(batch.worldBox)) {
+          proxyVisible = false;
+        } else if (perspCam && tanHalfFov > 0 && batch.boundingSphere.radius > 0) {
+          _sphere.copy(batch.boundingSphere);
+          const dist = camera.position.distanceTo(_sphere.center);
+          if (dist > _sphere.radius * 4) {
+            const screenRadiusPx =
+              (_sphere.radius / (dist * tanHalfFov)) * (viewportHeightPx * 0.5);
+            if (screenRadiusPx < SUBPIXEL_CULL_RADIUS_PX) {
+              proxyVisible = false;
+            }
+          }
+        }
+      }
+
+      batch.proxy.visible = proxyVisible;
+      if (proxyVisible) {
+        activeBatchCount++;
+      }
       for (let s = 0; s < batch.sources.length; s++) {
         const m = batch.sources[s].mesh;
         m.visible = false;
@@ -501,6 +896,7 @@ export class SpatialOptimizer {
       batchedSourceMeshes,
       culledGroups: this.lastCulledGroups,
       cellCount: this.spatialCells.size,
+      lodCount: this.lodNodes.length,
     };
   }
 
@@ -513,6 +909,8 @@ export class SpatialOptimizer {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.rebuildSeq++;
     if (this.rebuildTimerId !== null) {
       globalThis.clearTimeout(this.rebuildTimerId);
       this.rebuildTimerId = null;
@@ -520,6 +918,7 @@ export class SpatialOptimizer {
     this.postRender();
     this.disposeBatches();
     this.cullableGroups = [];
+    this.lodNodes = [];
     this.spatialCells.clear();
     this.dynamicExcluded.clear();
     this.scene.remove(this.proxyGroup);

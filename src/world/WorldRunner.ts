@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { TypedEventEmitter } from '../core/events/TypedEventEmitter';
+import { AssetResourceCache } from '../core/runtime/AssetResourceCache';
+import { InitializationScheduler } from '../core/runtime/InitializationScheduler';
 import {
   resolveRelativeModulePath,
   transformJsModuleSource,
@@ -29,31 +31,10 @@ export interface CompiledWorldProgram {
   deactivate?: () => void | Promise<void>;
 }
 
-function dataUrlToBlobUrl(dataUrl: string): string | null {
-  if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return null;
-  if (typeof atob !== 'function') return null;
-  const commaIdx = dataUrl.indexOf(',');
-  if (commaIdx === -1) return null;
-  const header = dataUrl.slice(0, commaIdx);
-  const body = dataUrl.slice(commaIdx + 1);
-  const mimeMatch = /^data:([^;]+);base64$/i.exec(header);
-  if (!mimeMatch) return null;
-  try {
-    const binStr = atob(body);
-    const bytes = new Uint8Array(binStr.length);
-    for (let i = 0; i < binStr.length; i++) {
-      bytes[i] = binStr.charCodeAt(i);
-    }
-    const blob = new Blob([bytes], { type: mimeMatch[1] || 'application/octet-stream' });
-    return URL.createObjectURL(blob);
-  } catch {
-    return null;
-  }
-}
-
-export function compileWorldWorkspace(
+function buildCompiledWorkspaceProgram(
   workspace: WorldWorkspaceData,
-  assetUrlMap: Record<string, string> = {},
+  assetUrlMap: Record<string, string>,
+  skipPreValidation = false,
 ): { ok: true; program: CompiledWorldProgram; entryFile: string } | { ok: false; error: string } {
   const entryPath = workspace.entryFile;
   if (!entryPath) {
@@ -135,19 +116,20 @@ export function compileWorldWorkspace(
     return module.exports;
   };
 
-  // Pre-validate syntax of every JS file in the workspace before running
-  try {
-    for (const item of Object.values(files)) {
-      if (item.type === 'file' && isJavaScriptEntryCandidate(item.path) && item.encoding !== 'dataUrl') {
-        const checkBody = transformJsModuleSource(item.content ?? '');
-        new Function('module', 'exports', 'require', '__require', '__runtime', checkBody);
+  if (!skipPreValidation) {
+    try {
+      for (const item of Object.values(files)) {
+        if (item.type === 'file' && isJavaScriptEntryCandidate(item.path) && item.encoding !== 'dataUrl') {
+          const checkBody = transformJsModuleSource(item.content ?? '');
+          new Function('module', 'exports', 'require', '__require', '__runtime', checkBody);
+        }
       }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
   }
 
   return {
@@ -179,6 +161,65 @@ export function compileWorldWorkspace(
   };
 }
 
+export function compileWorldWorkspace(
+  workspace: WorldWorkspaceData,
+  assetUrlMap: Record<string, string> = {},
+): { ok: true; program: CompiledWorldProgram; entryFile: string } | { ok: false; error: string } {
+  return buildCompiledWorkspaceProgram(workspace, assetUrlMap, false);
+}
+
+export async function compileWorldWorkspaceAsync(
+  workspace: WorldWorkspaceData,
+  assetUrlMap: Record<string, string> = {},
+  scheduler?: InitializationScheduler,
+): Promise<{ ok: true; program: CompiledWorldProgram; entryFile: string } | { ok: false; error: string }> {
+  const jsEntries = Object.values(workspace.entries).filter(
+    (item) =>
+      item.type === 'file' &&
+      isJavaScriptEntryCandidate(item.path) &&
+      item.encoding !== 'dataUrl',
+  );
+
+  let totalChars = 0;
+  for (let i = 0; i < jsEntries.length; i++) {
+    totalChars += jsEntries[i].content?.length ?? 0;
+  }
+
+  // Fast synchronous path for lightweight/typical workspaces (zero scheduler overhead)
+  if (!scheduler || (jsEntries.length <= 16 && totalChars <= 120_000)) {
+    return buildCompiledWorkspaceProgram(workspace, assetUrlMap, false);
+  }
+
+  let syntaxError: string | null = null;
+  const ok = await scheduler.processInBatches(
+    jsEntries,
+    (item) => {
+      if (syntaxError) return;
+      try {
+        const checkBody = transformJsModuleSource(item.content ?? '');
+        new Function('module', 'exports', 'require', '__require', '__runtime', checkBody);
+      } catch (err) {
+        syntaxError = err instanceof Error ? err.message : String(err);
+      }
+    },
+    {
+      fastThreshold: 16,
+      minBatchSize: 4,
+      priority: 'high',
+      label: 'world-script-compile',
+    },
+  );
+
+  if (!ok) {
+    return { ok: false, error: 'World compilation cancelled.' };
+  }
+  if (syntaxError) {
+    return { ok: false, error: syntaxError };
+  }
+
+  return buildCompiledWorkspaceProgram(workspace, assetUrlMap, true);
+}
+
 export class WorldRuntimeManager {
   readonly events = new TypedEventEmitter<WorldRuntimeEvents>();
 
@@ -186,8 +227,11 @@ export class WorldRuntimeManager {
   private state: WorldRuntimeState = { status: 'idle', entryFile: null };
   private compiled: CompiledWorldProgram | null = null;
   private disposers: Array<() => void> = [];
-  private blobUrls: string[] = [];
   private restoreUrlModifier: (() => void) | null = null;
+
+  private assetCache = new AssetResourceCache();
+  private initScheduler = new InitializationScheduler({ sliceBudgetMs: 6 });
+  private runSeq = 0;
 
   constructor(viewport: NoveraViewport) {
     this.viewport = viewport;
@@ -197,30 +241,37 @@ export class WorldRuntimeManager {
     return { ...this.state };
   }
 
+  clearAssetCache(): void {
+    this.assetCache.clearAll();
+  }
+
   async run(workspace: WorldWorkspaceData): Promise<{ ok: boolean; error?: string }> {
+    const runStartMs = performance.now();
+    const seq = ++this.runSeq;
+
+    this.initScheduler.cancelPending();
+    (this.viewport as { cancelPendingInit?: () => void }).cancelPendingInit?.();
+
     await this.stop();
-
-    const filesMap: Record<string, string> = {};
-    const assetUrlMap: Record<string, string> = {};
-    const createdBlobUrls: string[] = [];
-
-    for (const entry of Object.values(workspace.entries)) {
-      if (entry.type !== 'file') continue;
-      if (entry.encoding === 'dataUrl' && entry.content) {
-        const blobUrl = dataUrlToBlobUrl(entry.content) ?? entry.content;
-        if (blobUrl.startsWith('blob:')) {
-          createdBlobUrls.push(blobUrl);
-        }
-        assetUrlMap[entry.path] = blobUrl;
-        filesMap[entry.path] = blobUrl;
-      } else {
-        filesMap[entry.path] = entry.content ?? '';
-      }
+    if (seq !== this.runSeq) {
+      return { ok: false, error: 'World run superseded.' };
     }
 
-    const compiled = compileWorldWorkspace(workspace, assetUrlMap);
+    const prep = await this.assetCache.prepareWorkspaceAssets(workspace);
+    if (seq !== this.runSeq) {
+      return { ok: false, error: 'World run superseded.' };
+    }
+
+    const compiled = await compileWorldWorkspaceAsync(
+      workspace,
+      prep.assetUrlMap,
+      this.initScheduler,
+    );
+    if (seq !== this.runSeq) {
+      return { ok: false, error: 'World run superseded.' };
+    }
+
     if (!compiled.ok) {
-      this.revokeUrls(createdBlobUrls);
       this.state = {
         status: 'error',
         entryFile: workspace.entryFile,
@@ -230,9 +281,8 @@ export class WorldRuntimeManager {
       return { ok: false, error: compiled.error };
     }
 
-    this.blobUrls = createdBlobUrls;
     this.compiled = compiled.program;
-    this.installAssetUrlModifier(assetUrlMap);
+    this.installAssetUrlModifier(prep.assetUrlMap);
 
     const ctx: NoveraRuntimeContext = {
       THREE,
@@ -240,7 +290,7 @@ export class WorldRuntimeManager {
       camera: this.viewport.camera,
       renderer: this.viewport.renderer,
       controls: this.viewport.controls,
-      files: Object.freeze(filesMap),
+      files: Object.freeze(prep.filesMap),
       onUpdate: (fn) => {
         const unsub = this.viewport.registerUpdate(WORLD_RUNTIME_OWNER_ID, fn, (err) => {
           this.handleRuntimeError(workspace.entryFile, err);
@@ -264,6 +314,21 @@ export class WorldRuntimeManager {
       await compiled.program.activate(ctx);
       this.viewport.setActiveTaggingExtension(null);
       this.viewport.scene.removeEventListener('childadded', onChildAddedTag);
+
+      if (seq !== this.runSeq) {
+        await this.stop();
+        return { ok: false, error: 'World run superseded.' };
+      }
+
+      const worldInitMs = Math.round((performance.now() - runStartMs) * 100) / 100;
+      (
+        this.viewport as {
+          recordStartupMetrics?: (m: { worldInitMs?: number; assetPrepMs?: number }) => void;
+        }
+      ).recordStartupMetrics?.({
+        worldInitMs,
+        assetPrepMs: prep.prepDurationMs,
+      });
 
       this.state = {
         status: 'running',
@@ -290,6 +355,9 @@ export class WorldRuntimeManager {
   }
 
   async stop(options: { preserveError?: boolean; entryFile?: string | null } = {}): Promise<void> {
+    this.initScheduler.cancelPending();
+    (this.viewport as { cancelPendingInit?: () => void }).cancelPendingInit?.();
+
     if (this.compiled?.deactivate) {
       try {
         await this.compiled.deactivate();
@@ -313,8 +381,6 @@ export class WorldRuntimeManager {
       this.restoreUrlModifier();
       this.restoreUrlModifier = null;
     }
-    this.revokeUrls(this.blobUrls);
-    this.blobUrls = [];
 
     // Remove & dispose objects created by the world's previous script run, leaving extension objects untouched
     const toRemove = this.viewport.scene.children.filter(
@@ -333,10 +399,14 @@ export class WorldRuntimeManager {
       };
       this.emitState();
     }
+    (this.viewport as { notifyWorldStopped?: () => void }).notifyWorldStopped?.();
     this.viewport.requestRender();
   }
 
   dispose(): void {
+    this.runSeq++;
+    this.initScheduler.dispose();
+    this.assetCache.dispose();
     void this.stop();
   }
 
@@ -379,17 +449,6 @@ export class WorldRuntimeManager {
       errorMessage: err instanceof Error ? err.message : String(err),
     };
     this.emitState();
-  }
-
-  private revokeUrls(urls: string[]): void {
-    if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
-    for (const url of urls) {
-      try {
-        URL.revokeObjectURL(url);
-      } catch {
-        // ignore
-      }
-    }
   }
 
   private emitState(): void {
