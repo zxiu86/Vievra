@@ -17,10 +17,8 @@ export type ExtensionCapability =
   | 'assets'
   | 'surfaces'
   | 'tools'
-  | 'inspector'
   | 'lighting'
-  | 'environment'
-  | 'timeline';
+  | 'environment';
 
 export interface ExtensionManifest {
   id: string;
@@ -29,23 +27,22 @@ export interface ExtensionManifest {
   apiVersion: string;
   author: string;
   description: string;
-  categories: string[];
+  categories?: string[];
   capabilities: ExtensionCapability[];
   dependencies?: string[];
 }
 
-export interface InspectorControlSchema {
-  key: string;
-  label: string;
-  type: 'number' | 'boolean' | 'color' | 'select' | 'text';
-  min?: number;
-  max?: number;
-  step?: number;
-  options?: { label: string; value: string }[];
+export interface StoredExtensionPackage {
+  manifest: ExtensionManifest;
+  code: string;
+  enabled: boolean;
+  builtIn: boolean;
+  updatedAt: number;
 }
 
 export interface AssetBuildContext {
   entity: WorldEntity;
+  THREE: typeof THREE;
   acquireGeometry: (key: string, factory: () => THREE.BufferGeometry) => THREE.BufferGeometry;
   acquireMaterial: (key: string, factory: () => THREE.Material) => THREE.Material;
   acquireTexture: (key: string, factory: () => THREE.Texture) => THREE.Texture;
@@ -61,15 +58,11 @@ export interface AssetDefinition {
   footprint: Vec3;
   pivot: PivotMode;
   defaultProperties: Record<string, unknown>;
-  inspectorSchema?: InspectorControlSchema[];
   surfaceCapabilities?: SurfaceCapability[];
   requiredPlacementSurface?: SurfaceCapability;
   defaultLocalLights?: LocalLightSpec[];
-  /** Builds the live Three.js 3D Object3D for an instance */
   buildMesh: (ctx: AssetBuildContext) => THREE.Object3D;
-  /** Optional surface provider registration when placed */
   createSurface?: (entity: WorldEntity) => Omit<RegisteredSurface, 'extensionId'> | null;
-  /** Optional portable snapshot so placed objects survive extension removal */
   createSnapshot?: (entity: WorldEntity) => EntityGeometrySnapshot;
 }
 
@@ -78,34 +71,58 @@ export interface ExtensionToolDefinition {
   extensionId: string;
   label: string;
   description: string;
-  action: () => void;
+  action: () => void | Promise<void>;
 }
 
+export interface WorldAddOptions {
+  /** Optional local id for idempotent updates across extension reloads */
+  id?: string;
+  name?: string;
+  category?: string;
+  position?: Vec3 | [number, number, number];
+  rotation?: Vec3 | [number, number, number];
+  scale?: Vec3 | [number, number, number];
+  pivot?: PivotMode;
+  /** Marks this object as a surface others can snap onto */
+  surface?: boolean | SurfaceCapability[];
+  /** Custom height sampler for uneven terrain surfaces */
+  getHeightAt?: (worldX: number, worldZ: number) => number | null;
+}
+
+/**
+ * Documented Runtime API passed into every NOVERA extension's `activate(novera)`.
+ */
 export interface NoveraExtensionContext {
   readonly extensionId: string;
   readonly apiVersion: string;
+  readonly THREE: typeof THREE;
+  readonly world: {
+    add: (object: THREE.Object3D, options?: WorldAddOptions) => WorldEntity;
+    remove: (entityId: string) => boolean;
+    getEntities: () => WorldEntity[];
+    sampleSurface: (worldX: number, worldZ: number) => number | null;
+  };
+  readonly environment: {
+    set: (patch: Partial<EnvironmentConfig>) => void;
+    get: () => EnvironmentConfig;
+    reset: () => void;
+  };
   registerAsset(asset: Omit<AssetDefinition, 'extensionId'>): void;
   registerTool(tool: Omit<ExtensionToolDefinition, 'extensionId'>): void;
-  getWorldEntities(): WorldEntity[];
-  updateEnvironment(patch: Partial<EnvironmentConfig>): void;
-  getEnvironment(): EnvironmentConfig;
-  spawnEntityFromAsset(assetId: string, position: Vec3, properties?: Record<string, unknown>): WorldEntity | null;
   onCleanup(fn: () => void): void;
 }
 
 export interface NoveraExtension {
   manifest: ExtensionManifest;
+  code?: string;
   activate(ctx: NoveraExtensionContext): void | Promise<void>;
   deactivate?(): void | Promise<void>;
 }
 
-/**
- * Declarative JSON package schema allowing creators to install new asset
- * extensions at runtime without modifying Core source code.
- */
 export interface CustomExtensionPackage {
   manifest: ExtensionManifest;
-  assets: Array<{
+  code?: string;
+  assets?: Array<{
     id: string;
     name: string;
     category: string;

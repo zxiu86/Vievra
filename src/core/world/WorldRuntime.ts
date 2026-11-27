@@ -2,11 +2,9 @@ import { TypedEventEmitter } from '../events/TypedEventEmitter';
 import { SpatialIndex } from '../spatial/SpatialIndex';
 import {
   DEFAULT_EMPTY_ENVIRONMENT,
-  type DirectorCamera,
   type EnvironmentConfig,
   type RegisteredSurface,
   type SurfaceCapability,
-  type TimelineState,
   type Transform,
   type Vec3,
   type WorldBounds,
@@ -21,15 +19,13 @@ export interface WorldEvents extends Record<string, unknown> {
   'surface:unregistered': { id: string };
   'environment:changed': EnvironmentConfig;
   'world:cleared': undefined;
-  'cameras:changed': DirectorCamera[];
-  'timeline:changed': TimelineState;
 }
 
 /**
  * Core WorldRuntime.
  *
  * Architectural guarantee:
- * - Starts COMPLETELY EMPTY (no terrain, no ground mesh, no city, no trees).
+ * - Starts COMPLETELY EMPTY (no terrain, no ground mesh, no city, no trees, no sky).
  * - Owns placed project entities independently from extensions.
  * - Tracks expandable spatial chunks and registered surfaces dynamically.
  */
@@ -40,13 +36,6 @@ export class WorldRuntime {
   private entities = new Map<string, WorldEntity>();
   private surfaces = new Map<string, RegisteredSurface>();
   private environment: EnvironmentConfig = { ...DEFAULT_EMPTY_ENVIRONMENT };
-  private directorCameras: DirectorCamera[] = [];
-  private activeDirectorCameraId: string | null = null;
-  private timeline: TimelineState = {
-    duration: 10,
-    fps: 30,
-    tracks: [],
-  };
 
   constructor(chunkSize = 64) {
     this.spatial = new SpatialIndex(chunkSize);
@@ -57,14 +46,39 @@ export class WorldRuntime {
   addEntity(entity: WorldEntity): WorldEntity {
     const copy: WorldEntity = structuredClone(entity);
     this.entities.set(copy.id, copy);
-    const radius = Math.max(
-      copy.footprint.x * copy.transform.scale.x,
-      copy.footprint.z * copy.transform.scale.z,
-      1,
-    ) * 0.5;
+    const radius =
+      Math.max(
+        copy.footprint.x * copy.transform.scale.x,
+        copy.footprint.z * copy.transform.scale.z,
+        1,
+      ) * 0.5;
     this.spatial.register(copy.id, copy.transform.position, radius);
     this.events.emit('entity:added', copy);
     return copy;
+  }
+
+  upsertEntityBySourceKey(sourceKey: string, entity: WorldEntity): WorldEntity {
+    for (const existing of this.entities.values()) {
+      if (existing.sourceKey === sourceKey) {
+        const merged: WorldEntity = {
+          ...structuredClone(entity),
+          id: existing.id,
+          createdAt: existing.createdAt,
+          updatedAt: Date.now(),
+        };
+        this.entities.set(existing.id, merged);
+        const radius =
+          Math.max(
+            merged.footprint.x * merged.transform.scale.x,
+            merged.footprint.z * merged.transform.scale.z,
+            1,
+          ) * 0.5;
+        this.spatial.updatePosition(existing.id, merged.transform.position, radius);
+        this.events.emit('entity:updated', merged);
+        return merged;
+      }
+    }
+    return this.addEntity({ ...entity, sourceKey });
   }
 
   getEntity(id: string): WorldEntity | undefined {
@@ -84,14 +98,14 @@ export class WorldRuntime {
     if (!existing) return null;
     existing.transform = structuredClone(transform);
     existing.updatedAt = Date.now();
-    const radius = Math.max(
-      existing.footprint.x * existing.transform.scale.x,
-      existing.footprint.z * existing.transform.scale.z,
-      1,
-    ) * 0.5;
+    const radius =
+      Math.max(
+        existing.footprint.x * existing.transform.scale.x,
+        existing.footprint.z * existing.transform.scale.z,
+        1,
+      ) * 0.5;
     this.spatial.updatePosition(id, existing.transform.position, radius);
 
-    // Sync any registered surface bounds attached to this entity
     for (const surface of this.surfaces.values()) {
       if (surface.entityId === id) {
         const halfX = (existing.footprint.x * existing.transform.scale.x) / 2;
@@ -123,11 +137,12 @@ export class WorldRuntime {
     };
     this.entities.set(id, updated);
     if (patch.transform) {
-      const radius = Math.max(
-        updated.footprint.x * updated.transform.scale.x,
-        updated.footprint.z * updated.transform.scale.z,
-        1,
-      ) * 0.5;
+      const radius =
+        Math.max(
+          updated.footprint.x * updated.transform.scale.x,
+          updated.footprint.z * updated.transform.scale.z,
+          1,
+        ) * 0.5;
       this.spatial.updatePosition(id, updated.transform.position, radius);
     }
     this.events.emit('entity:updated', updated);
@@ -139,7 +154,6 @@ export class WorldRuntime {
     if (!existed) return false;
     this.spatial.unregister(id);
 
-    // Unregister any surfaces owned by this entity
     for (const [surfaceId, surface] of Array.from(this.surfaces.entries())) {
       if (surface.entityId === id) {
         this.surfaces.delete(surfaceId);
@@ -155,14 +169,9 @@ export class WorldRuntime {
     this.entities.clear();
     this.surfaces.clear();
     this.spatial.clear();
-    this.directorCameras = [];
-    this.activeDirectorCameraId = null;
-    this.timeline = { duration: 10, fps: 30, tracks: [] };
     this.environment = { ...DEFAULT_EMPTY_ENVIRONMENT };
     this.events.emit('world:cleared', undefined);
     this.events.emit('environment:changed', this.environment);
-    this.events.emit('cameras:changed', []);
-    this.events.emit('timeline:changed', this.timeline);
   }
 
   // --- Surface Registration ---
@@ -187,10 +196,6 @@ export class WorldRuntime {
     return all.filter((s) => s.capabilities.includes(requiredCapability));
   }
 
-  /**
-   * Queries registered surfaces for elevation at `(worldX, worldZ)` without assuming
-   * any global flat ground plane exists. Returns `null` if no surface covers this point.
-   */
   sampleSurfaceAt(
     worldX: number,
     worldZ: number,
@@ -227,58 +232,10 @@ export class WorldRuntime {
     return this.getEnvironment();
   }
 
-  // --- Director Cameras ---
-
-  getDirectorCameras(): DirectorCamera[] {
-    return this.directorCameras.map((c) => structuredClone(c));
-  }
-
-  setDirectorCameras(cameras: DirectorCamera[], activeId: string | null = this.activeDirectorCameraId): void {
-    this.directorCameras = cameras.map((c) => structuredClone(c));
-    this.activeDirectorCameraId = activeId;
-    this.events.emit('cameras:changed', this.getDirectorCameras());
-  }
-
-  addDirectorCamera(camera: DirectorCamera): DirectorCamera {
-    const copy = structuredClone(camera);
-    this.directorCameras.push(copy);
-    this.events.emit('cameras:changed', this.getDirectorCameras());
-    return copy;
-  }
-
-  updateDirectorCamera(id: string, patch: Partial<DirectorCamera>): void {
-    const idx = this.directorCameras.findIndex((c) => c.id === id);
-    if (idx === -1) return;
-    this.directorCameras[idx] = { ...this.directorCameras[idx], ...patch, id };
-    this.events.emit('cameras:changed', this.getDirectorCameras());
-  }
-
-  removeDirectorCamera(id: string): void {
-    this.directorCameras = this.directorCameras.filter((c) => c.id !== id);
-    if (this.activeDirectorCameraId === id) {
-      this.activeDirectorCameraId = null;
-    }
-    this.events.emit('cameras:changed', this.getDirectorCameras());
-  }
-
-  getActiveDirectorCameraId(): string | null {
-    return this.activeDirectorCameraId;
-  }
-
-  setActiveDirectorCameraId(id: string | null): void {
-    this.activeDirectorCameraId = id;
-    this.events.emit('cameras:changed', this.getDirectorCameras());
-  }
-
-  // --- Timeline ---
-
-  getTimeline(): TimelineState {
-    return structuredClone(this.timeline);
-  }
-
-  setTimeline(timeline: TimelineState): void {
-    this.timeline = structuredClone(timeline);
-    this.events.emit('timeline:changed', this.getTimeline());
+  resetEnvironment(): EnvironmentConfig {
+    this.environment = { ...DEFAULT_EMPTY_ENVIRONMENT };
+    this.events.emit('environment:changed', this.getEnvironment());
+    return this.getEnvironment();
   }
 
   getWorldBounds(): WorldBounds {

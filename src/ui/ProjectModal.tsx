@@ -1,4 +1,4 @@
-import { Download, FilePlus2, History, Trash2, Upload, X } from 'lucide-react';
+import { Download, FilePlus2, History, Save, Trash2, Upload, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { ProjectDocument } from '../core/types';
 import type {
@@ -12,6 +12,8 @@ interface ProjectModalProps {
   onClose: () => void;
   storage: ProjectStorage;
   currentProject: ProjectDocument;
+  onRenameProject: (name: string) => void;
+  onSaveNow: () => Promise<void>;
   onCreateEmptyWorld: () => void;
   onLoadProjectDocument: (doc: ProjectDocument) => void;
   onExportJson: () => void;
@@ -23,6 +25,8 @@ export function ProjectModal(props: ProjectModalProps) {
     onClose,
     storage,
     currentProject,
+    onRenameProject,
+    onSaveNow,
     onCreateEmptyWorld,
     onLoadProjectDocument,
     onExportJson,
@@ -65,24 +69,51 @@ export function ProjectModal(props: ProjectModalProps) {
       role="dialog"
       aria-modal="true"
       aria-labelledby="project-modal-title"
-      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-3 sm:p-4"
     >
-      <div className="w-full max-w-2xl bg-[#14171f] border border-white/10 rounded-lg shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+      <div className="w-full max-w-2xl bg-[#14171f] border border-white/10 rounded-lg shadow-2xl overflow-hidden flex flex-col max-h-[88dvh]">
         <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
           <h2 id="project-modal-title" className="text-sm font-semibold text-white">
-            Projects, Persistence &amp; Recovery
+            World Projects &amp; Persistence
           </h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close projects dialog"
-            className="p-1 rounded text-neutral-400 hover:text-white hover:bg-white/10"
+            className="min-h-[44px] min-w-[44px] sm:min-h-[32px] sm:min-w-[32px] rounded text-neutral-400 hover:text-white hover:bg-white/10 flex items-center justify-center"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         <div className="p-4 overflow-y-auto space-y-5">
+          {/* Current World Name */}
+          <div className="space-y-1.5">
+            <label htmlFor="modal-project-name" className="block text-xs font-medium text-neutral-300">
+              Current World Name
+            </label>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                id="modal-project-name"
+                type="text"
+                value={currentProject.name}
+                onChange={(e) => onRenameProject(e.target.value)}
+                className="flex-1 min-h-[44px] sm:min-h-[36px] bg-[#0b0d12] border border-white/12 rounded-md px-3 text-base sm:text-xs text-white focus:outline-none focus:border-blue-500"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  await onSaveNow();
+                  refreshLists();
+                }}
+                className="min-h-[44px] sm:min-h-[36px] px-4 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white flex items-center justify-center gap-1.5 shrink-0"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>Save World</span>
+              </button>
+            </div>
+          </div>
+
           {/* Quick Actions */}
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -91,7 +122,7 @@ export function ProjectModal(props: ProjectModalProps) {
                 onCreateEmptyWorld();
                 onClose();
               }}
-              className="px-3 py-1.5 rounded bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white flex items-center gap-1.5"
+              className="min-h-[44px] sm:min-h-[34px] px-3 rounded bg-[#1e2430] hover:bg-[#272f3f] text-xs font-medium text-neutral-100 border border-white/10 flex items-center gap-1.5"
             >
               <FilePlus2 className="w-3.5 h-3.5" />
               <span>New Empty World</span>
@@ -100,13 +131,13 @@ export function ProjectModal(props: ProjectModalProps) {
             <button
               type="button"
               onClick={onExportJson}
-              className="px-3 py-1.5 rounded bg-[#1e2430] hover:bg-[#272f3f] text-xs font-medium text-neutral-100 border border-white/10 flex items-center gap-1.5"
+              className="min-h-[44px] sm:min-h-[34px] px-3 rounded bg-[#1e2430] hover:bg-[#272f3f] text-xs font-medium text-neutral-100 border border-white/10 flex items-center gap-1.5"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Export .novera.json</span>
             </button>
 
-            <label className="px-3 py-1.5 rounded bg-[#1e2430] hover:bg-[#272f3f] text-xs font-medium text-neutral-100 border border-white/10 flex items-center gap-1.5 cursor-pointer">
+            <label className="min-h-[44px] sm:min-h-[34px] px-3 rounded bg-[#1e2430] hover:bg-[#272f3f] text-xs font-medium text-neutral-100 border border-white/10 flex items-center gap-1.5 cursor-pointer">
               <Upload className="w-3.5 h-3.5" />
               <span>Import .novera.json</span>
               <input
@@ -122,10 +153,10 @@ export function ProjectModal(props: ProjectModalProps) {
 
           {/* Saved Projects */}
           <div className="space-y-2">
-            <h3 className="text-xs font-semibold text-neutral-200">Saved Projects</h3>
+            <h3 className="text-xs font-semibold text-neutral-200">Saved Worlds</h3>
             {projects.length === 0 ? (
               <p className="text-xs text-neutral-500">
-                No saved projects in browser database yet. Click Save in the top bar to persist "{currentProject.name}".
+                No saved worlds in browser database yet. Extension source files are stored separately from worlds.
               </p>
             ) : (
               <div className="space-y-1.5">
@@ -152,7 +183,7 @@ export function ProjectModal(props: ProjectModalProps) {
                             onClose();
                           }
                         }}
-                        className="px-2.5 py-1 rounded bg-[#212735] hover:bg-blue-600 text-xs text-white"
+                        className="min-h-[40px] sm:min-h-[30px] px-3 rounded bg-[#212735] hover:bg-blue-600 text-xs text-white"
                       >
                         Load
                       </button>
@@ -163,7 +194,7 @@ export function ProjectModal(props: ProjectModalProps) {
                           refreshLists();
                         }}
                         aria-label={`Delete project ${proj.name}`}
-                        className="p-1.5 rounded text-neutral-400 hover:text-red-400"
+                        className="min-h-[40px] min-w-[40px] sm:min-h-[30px] sm:min-w-[30px] rounded text-neutral-400 hover:text-red-400 flex items-center justify-center"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -182,7 +213,7 @@ export function ProjectModal(props: ProjectModalProps) {
             </h3>
             {backups.length === 0 ? (
               <p className="text-xs text-neutral-500">
-                Automatic recovery snapshots appear here as you build.
+                Automatic recovery snapshots appear here when you save or switch worlds.
               </p>
             ) : (
               <div className="space-y-1.5">
@@ -206,7 +237,7 @@ export function ProjectModal(props: ProjectModalProps) {
                         onLoadProjectDocument(bkp.document);
                         onClose();
                       }}
-                      className="px-2.5 py-1 rounded bg-[#212735] hover:bg-amber-600 text-xs text-white shrink-0"
+                      className="min-h-[40px] sm:min-h-[30px] px-3 rounded bg-[#212735] hover:bg-amber-600 text-xs text-white shrink-0"
                     >
                       Restore
                     </button>

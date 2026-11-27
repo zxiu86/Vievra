@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type {
   EntityGeometrySnapshot,
   MaterialOverride,
+  PivotMode,
   ProceduralMeshPartSpec,
 } from '../core/types';
 
@@ -14,6 +15,10 @@ export type MaterialAcquirer = (
   key: string,
   factory: () => THREE.Material,
 ) => THREE.Material;
+
+const _objectLoader = new THREE.ObjectLoader();
+const _box = new THREE.Box3();
+const _size = new THREE.Vector3();
 
 /**
  * Generates procedural tileable grayscale CanvasTextures for micro-relief bump/roughness
@@ -47,9 +52,56 @@ export function createProceduralGrainTexture(
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(repeat, repeat);
-  // Linear data texture (bump/roughness) -> NoColorSpace
   tex.colorSpace = THREE.NoColorSpace;
   return tex;
+}
+
+/**
+ * Captures a portable snapshot from any Three.js Object3D created by extension code
+ * so placed project entities survive extension disabling, removal, and page reloads.
+ */
+export function captureSnapshotFromObject3D(
+  object: THREE.Object3D,
+  pivot: PivotMode = 'bottom-center',
+): EntityGeometrySnapshot {
+  object.updateMatrixWorld(true);
+  _box.setFromObject(object);
+  if (_box.isEmpty()) {
+    _size.set(2, 2, 2);
+  } else {
+    _box.getSize(_size);
+  }
+
+  const footprint = {
+    x: Math.max(0.25, Math.round(_size.x * 100) / 100),
+    y: Math.max(0.25, Math.round(_size.y * 100) / 100),
+    z: Math.max(0.25, Math.round(_size.z * 100) / 100),
+  };
+
+  let threeJson: Record<string, unknown> | undefined;
+  try {
+    threeJson = object.toJSON() as unknown as Record<string, unknown>;
+  } catch {
+    threeJson = undefined;
+  }
+
+  return {
+    footprint,
+    pivot,
+    parts: [
+      {
+        kind: 'box',
+        args: [footprint.x, footprint.y, footprint.z],
+        position: { x: 0, y: footprint.y * 0.5, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        color: '#64748b',
+        roughness: 0.7,
+        metalness: 0.1,
+      },
+    ],
+    threeJson,
+  };
 }
 
 function createPartGeometry(spec: ProceduralMeshPartSpec): THREE.BufferGeometry {
@@ -89,10 +141,6 @@ function createPartGeometry(spec: ProceduralMeshPartSpec): THREE.BufferGeometry 
   }
 }
 
-/**
- * Builds a Three.js Group from portable `ProceduralMeshPartSpec[]`.
- * Used both by extensions and by Core's fallback renderer when an extension is disabled/uninstalled.
- */
 export function buildGroupFromPartSpecs(
   parts: ProceduralMeshPartSpec[],
   acquireGeometry: GeometryAcquirer,
@@ -163,7 +211,22 @@ export function buildFallbackMeshFromSnapshot(
   acquireGeometry: GeometryAcquirer,
   acquireMaterial: MaterialAcquirer,
   override?: MaterialOverride,
-): THREE.Group {
+): THREE.Object3D {
+  if (snapshot?.threeJson) {
+    try {
+      const parsed = _objectLoader.parse(snapshot.threeJson);
+      parsed.traverse((child) => {
+        if (child instanceof THREE.Mesh) {
+          child.castShadow = true;
+          child.receiveShadow = true;
+        }
+      });
+      return parsed;
+    } catch {
+      // Fall through to parts fallback
+    }
+  }
+
   if (snapshot && snapshot.parts.length > 0) {
     return buildGroupFromPartSpecs(
       snapshot.parts,
@@ -174,7 +237,6 @@ export function buildFallbackMeshFromSnapshot(
     );
   }
 
-  // Minimal safe fallback box if an imported project has neither extension nor snapshot
   const group = new THREE.Group();
   const geoKey = 'fallback:box:2,2,2';
   const matKey = 'fallback:missing-ext-mat';

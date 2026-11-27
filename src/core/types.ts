@@ -92,6 +92,8 @@ export interface EntityGeometrySnapshot {
   footprint: Vec3;
   pivot: PivotMode;
   parts: ProceduralMeshPartSpec[];
+  /** Serialized Three.js Object3D JSON for arbitrary procedural extension meshes */
+  threeJson?: Record<string, unknown>;
 }
 
 export interface WorldEntity {
@@ -100,6 +102,8 @@ export interface WorldEntity {
   assetId: string;
   extensionId: string;
   extensionVersion: string;
+  /** Deterministic key for idempotent reload updates from programmable extensions */
+  sourceKey?: string;
   category: string;
   transform: Transform;
   pivot: PivotMode;
@@ -109,7 +113,7 @@ export interface WorldEntity {
   surfaceCapabilities?: SurfaceCapability[];
   /** Custom asset/extension parameters */
   properties: Record<string, unknown>;
-  /** Material overrides editable in Inspector */
+  /** Material overrides */
   materialOverride?: MaterialOverride;
   /** Genuine local lights attached to this instance */
   localLights?: LocalLightSpec[];
@@ -125,7 +129,7 @@ export interface WorldEntity {
 
 export interface EnvironmentConfig {
   enabled: boolean;
-  preset: 'empty-studio' | 'clear-day' | 'golden-hour' | 'overcast' | 'night-city';
+  preset: 'empty-studio' | 'clear-day' | 'golden-hour' | 'overcast' | 'night-city' | 'custom';
   backgroundColor: string;
   sunEnabled: boolean;
   sunElevation: number; // degrees: -15 to 90
@@ -141,50 +145,6 @@ export interface EnvironmentConfig {
   skyDomeEnabled: boolean;
   shadowsEnabled: boolean;
   exposure: number;
-}
-
-export interface DirectorCamera {
-  id: string;
-  name: string;
-  position: Vec3;
-  target: Vec3;
-  fov: number;
-  aspectPreset: '9:16' | '16:9' | '1:1' | 'free';
-}
-
-export type KeyframeProperty =
-  | 'position.x'
-  | 'position.y'
-  | 'position.z'
-  | 'rotation.x'
-  | 'rotation.y'
-  | 'rotation.z'
-  | 'scale.x'
-  | 'scale.y'
-  | 'scale.z'
-  | 'fov'
-  | 'sunElevation';
-
-export interface TimelineKeyframe {
-  id: string;
-  time: number; // seconds
-  value: number;
-  easing: 'linear' | 'smooth' | 'step';
-}
-
-export interface TimelineTrack {
-  id: string;
-  targetType: 'entity' | 'camera' | 'environment';
-  targetId: string;
-  property: KeyframeProperty;
-  label: string;
-  keyframes: TimelineKeyframe[];
-}
-
-export interface TimelineState {
-  duration: number;
-  fps: number;
-  tracks: TimelineTrack[];
 }
 
 export interface WorldBounds {
@@ -215,41 +175,24 @@ export interface ProjectDocument {
     position: Vec3;
     target: Vec3;
     fov: number;
-    projection: 'perspective' | 'orthographic';
   };
-  directorCameras: DirectorCamera[];
-  activeDirectorCameraId: string | null;
   entities: WorldEntity[];
-  timeline: TimelineState;
   extensionRefs: ProjectExtensionRef[];
   settings: {
     gridVisible: boolean;
     gridSize: number;
     snapEnabled: boolean;
     snapStep: number;
-    rotationSnapDeg: number;
     voidPlaneHelperEnabled: boolean;
-    helpersVisible: boolean;
   };
   /** Preserved unknown top-level data for forward/backward compatibility */
   extra?: Record<string, unknown>;
 }
 
-export interface RenderExportConfig {
-  cameraId: string | 'viewport';
-  aspectPreset: '9:16' | '16:9' | '1:1';
-  width: number;
-  height: number;
-  fps: number;
-  duration: number;
-  format: 'webm' | 'png-sequence' | 'png-still';
-  shadows: boolean;
-}
-
 export const DEFAULT_EMPTY_ENVIRONMENT: EnvironmentConfig = {
   enabled: false,
   preset: 'empty-studio',
-  backgroundColor: '#0d0f13',
+  backgroundColor: '#0b0d12',
   sunEnabled: true,
   sunElevation: 38,
   sunAzimuth: 135,
@@ -263,5 +206,5 @@ export const DEFAULT_EMPTY_ENVIRONMENT: EnvironmentConfig = {
   fogColor: '#1a202c',
   skyDomeEnabled: false,
   shadowsEnabled: true,
-  exposure: 1.08,
+  exposure: 1.05,
 };

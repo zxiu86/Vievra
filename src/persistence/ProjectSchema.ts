@@ -21,25 +21,15 @@ export function createEmptyProjectDocument(name = 'Untitled World'): ProjectDocu
       position: { x: 24, y: 18, z: 28 },
       target: { x: 0, y: 0, z: 0 },
       fov: 48,
-      projection: 'perspective',
     },
-    directorCameras: [],
-    activeDirectorCameraId: null,
     entities: [],
-    timeline: {
-      duration: 10,
-      fps: 30,
-      tracks: [],
-    },
     extensionRefs: [],
     settings: {
       gridVisible: true,
       gridSize: 120,
       snapEnabled: true,
       snapStep: 1,
-      rotationSnapDeg: 15,
       voidPlaneHelperEnabled: false,
-      helpersVisible: true,
     },
   };
 }
@@ -101,7 +91,7 @@ export function validateProjectDocument(raw: unknown): ValidationResult {
 
   if (typeof doc.schemaVersion === 'number' && doc.schemaVersion > NOVERA_PROJECT_SCHEMA_VERSION) {
     warnings.push(
-      `Project schema v${doc.schemaVersion} is newer than studio v${NOVERA_PROJECT_SCHEMA_VERSION}; unknown fields will be preserved.`,
+      `Project schema v${doc.schemaVersion} is newer than v${NOVERA_PROJECT_SCHEMA_VERSION}; unknown fields will be preserved.`,
     );
   }
 
@@ -116,10 +106,7 @@ const KNOWN_PROJECT_KEYS = new Set([
   'updatedAt',
   'environment',
   'viewportCamera',
-  'directorCameras',
-  'activeDirectorCameraId',
   'entities',
-  'timeline',
   'extensionRefs',
   'settings',
   'extra',
@@ -131,6 +118,7 @@ const KNOWN_ENTITY_KEYS = new Set([
   'assetId',
   'extensionId',
   'extensionVersion',
+  'sourceKey',
   'category',
   'transform',
   'pivot',
@@ -147,10 +135,6 @@ const KNOWN_ENTITY_KEYS = new Set([
   'unknownFields',
 ]);
 
-/**
- * Migrates and normalizes a raw parsed project JSON object into a valid
- * `ProjectDocument`, preserving all unknown top-level and entity-level fields.
- */
 export function migrateAndNormalizeProject(raw: unknown): ProjectDocument {
   const validation = validateProjectDocument(raw);
   if (!validation.valid) {
@@ -160,7 +144,6 @@ export function migrateAndNormalizeProject(raw: unknown): ProjectDocument {
   const src = raw as Record<string, unknown>;
   const base = createEmptyProjectDocument(String(src.name || 'Loaded World'));
 
-  // Preserve unknown top-level keys without silent loss
   const preservedExtra: Record<string, unknown> =
     src.extra && typeof src.extra === 'object'
       ? { ...(src.extra as Record<string, unknown>) }
@@ -191,6 +174,7 @@ export function migrateAndNormalizeProject(raw: unknown): ProjectDocument {
       assetId: String(e.assetId),
       extensionId: typeof e.extensionId === 'string' ? e.extensionId : 'unknown',
       extensionVersion: typeof e.extensionVersion === 'string' ? e.extensionVersion : '0.0.0',
+      sourceKey: typeof e.sourceKey === 'string' ? e.sourceKey : undefined,
       category: typeof e.category === 'string' ? e.category : 'Custom',
       transform: structuredClone(e.transform as WorldEntity['transform']),
       pivot:
@@ -236,10 +220,6 @@ export function migrateAndNormalizeProject(raw: unknown): ProjectDocument {
     src.settings && typeof src.settings === 'object'
       ? (src.settings as Partial<ProjectDocument['settings']>)
       : {};
-  const timelineSrc =
-    src.timeline && typeof src.timeline === 'object'
-      ? (src.timeline as Partial<ProjectDocument['timeline']>)
-      : {};
 
   return {
     schemaVersion:
@@ -255,20 +235,8 @@ export function migrateAndNormalizeProject(raw: unknown): ProjectDocument {
       position: isVec3(camSrc.position) ? { ...camSrc.position } : base.viewportCamera.position,
       target: isVec3(camSrc.target) ? { ...camSrc.target } : base.viewportCamera.target,
       fov: typeof camSrc.fov === 'number' ? camSrc.fov : base.viewportCamera.fov,
-      projection:
-        camSrc.projection === 'orthographic' ? 'orthographic' : 'perspective',
     },
-    directorCameras: Array.isArray(src.directorCameras)
-      ? structuredClone(src.directorCameras as ProjectDocument['directorCameras'])
-      : [],
-    activeDirectorCameraId:
-      typeof src.activeDirectorCameraId === 'string' ? src.activeDirectorCameraId : null,
     entities: normalizedEntities,
-    timeline: {
-      duration: typeof timelineSrc.duration === 'number' ? timelineSrc.duration : 10,
-      fps: typeof timelineSrc.fps === 'number' ? timelineSrc.fps : 30,
-      tracks: Array.isArray(timelineSrc.tracks) ? structuredClone(timelineSrc.tracks) : [],
-    },
     extensionRefs: Array.isArray(src.extensionRefs)
       ? structuredClone(src.extensionRefs as ProjectExtensionRef[])
       : [],
