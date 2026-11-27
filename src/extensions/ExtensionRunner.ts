@@ -1,3 +1,8 @@
+import {
+  resolveRelativeModulePath,
+  transformJsModuleSource,
+} from '../core/runtime/moduleTransform';
+import { resolveThreeAddonModule } from '../core/runtime/threeAddons';
 import type {
   ExtensionFile,
   ExtensionFileKind,
@@ -60,91 +65,6 @@ export function normalizeManifest(
   };
 }
 
-function resolveRelativePath(fromFile: string, spec: string): string {
-  const cleanSpec = spec.replace(/^\.\//, '');
-  const dirParts = fromFile.split('/').slice(0, -1);
-  for (const part of cleanSpec.split('/')) {
-    if (!part || part === '.') continue;
-    if (part === '..') dirParts.pop();
-    else dirParts.push(part);
-  }
-  return dirParts.join('/');
-}
-
-/**
- * Lightweight ES-module/CommonJS transformer so multi-file JS extensions
- * (including relative `import` / `export` across the extension's own files)
- * run natively in the browser without modifying user Three.js logic.
- */
-function transformJsSource(source: string): string {
-  let code = source;
-
-  // Transform relative ES imports: `import x from './foo.js'` / `import { a, b as c } from './foo.js'`
-  code = code.replace(
-    /^\s*import\s+(\w+)\s+from\s+['"](\.[^'"]+)['"]\s*;?/gm,
-    (_m, defName, spec) => `const ${defName} = (__require(${JSON.stringify(spec)}).default ?? __require(${JSON.stringify(spec)}));`,
-  );
-  code = code.replace(
-    /^\s*import\s+\*\s+as\s+(\w+)\s+from\s+['"](\.[^'"]+)['"]\s*;?/gm,
-    (_m, nsName, spec) => `const ${nsName} = __require(${JSON.stringify(spec)});`,
-  );
-  code = code.replace(
-    /^\s*import\s+\{([^}]+)\}\s+from\s+['"](\.[^'"]+)['"]\s*;?/gm,
-    (_m, specifiers, spec) => {
-      const mapped = specifiers
-        .split(',')
-        .map((s: string) => s.trim().replace(/\s+as\s+/g, ': '))
-        .join(', ');
-      return `const { ${mapped} } = __require(${JSON.stringify(spec)});`;
-    },
-  );
-
-  // Transform `export async function name` / `export function name`
-  code = code.replace(
-    /\bexport\s+(async\s+)?function\s+([A-Za-z_$][\w$]*)/g,
-    (_m, asyncKw = '', fnName) =>
-      `${asyncKw}function ${fnName}`,
-  );
-  // Collect exported function/variable declarations after top-level execution
-  const exportedNames: string[] = [];
-  const fnExportRe = /\bexport\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/g;
-  let match: RegExpExecArray | null;
-  while ((match = fnExportRe.exec(source)) !== null) {
-    exportedNames.push(match[1]);
-  }
-  const varExportRe = /\bexport\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g;
-  while ((match = varExportRe.exec(source)) !== null) {
-    exportedNames.push(match[1]);
-  }
-
-  code = code.replace(/\bexport\s+(const|let|var)\s+([A-Za-z_$][\w$]*)/g, '$1 $2');
-  code = code.replace(/\bexport\s+class\s+([A-Za-z_$][\w$]*)/g, 'class $1');
-
-  const classExportRe = /\bexport\s+class\s+([A-Za-z_$][\w$]*)/g;
-  while ((match = classExportRe.exec(source)) !== null) {
-    exportedNames.push(match[1]);
-  }
-
-  // Transform `export default ...`
-  code = code.replace(/\bexport\s+default\s+/g, 'const __defaultExport = ');
-
-  const exportLines = exportedNames
-    .map((n) => `if (typeof ${n} !== 'undefined') exports.${n} = ${n};`)
-    .join('\n');
-
-  return `
-    "use strict";
-    const { THREE, scene, camera, renderer, controls, files, onUpdate, onDispose } = __runtime;
-    ${code}
-    ${exportLines}
-    if (typeof __defaultExport !== 'undefined') {
-      exports.default = __defaultExport;
-    }
-    if (typeof activate === 'function' && !exports.activate) exports.activate = activate;
-    if (typeof deactivate === 'function' && !exports.deactivate) exports.deactivate = deactivate;
-  `;
-}
-
 export function compileExtensionFiles(
   manifest: ExtensionManifest,
   files: Record<string, ExtensionFile>,
@@ -175,19 +95,27 @@ export function compileExtensionFiles(
       moduleCache.set(filePath, parsed);
       return parsed;
     }
+    if (file.kind === 'text') {
+      const textMod = { default: file.content };
+      moduleCache.set(filePath, textMod);
+      return textMod;
+    }
 
     const module = { exports: {} as Record<string, unknown> };
     moduleCache.set(filePath, module.exports);
 
     const localRequire = (spec: string): Record<string, unknown> => {
-      const resolved = resolveRelativePath(filePath, spec);
+      const addon = resolveThreeAddonModule(spec);
+      if (addon) return addon;
+      const resolved = resolveRelativeModulePath(filePath, spec);
       if (files[resolved]) return loadModule(resolved, runtime);
       if (files[`${resolved}.js`]) return loadModule(`${resolved}.js`, runtime);
+      if (files[`${resolved}.mjs`]) return loadModule(`${resolved}.mjs`, runtime);
       if (files[`${resolved}.json`]) return loadModule(`${resolved}.json`, runtime);
       throw new Error(`Cannot resolve "${spec}" from "${filePath}".`);
     };
 
-    const wrapped = transformJsSource(file.content);
+    const wrapped = transformJsModuleSource(file.content);
     const fn = new Function(
       'module',
       'exports',
@@ -211,7 +139,7 @@ export function compileExtensionFiles(
   try {
     for (const file of Object.values(files)) {
       if (file.kind === 'js') {
-        const checkBody = transformJsSource(file.content);
+        const checkBody = transformJsModuleSource(file.content);
         new Function('module', 'exports', 'require', '__require', '__runtime', checkBody);
       }
     }

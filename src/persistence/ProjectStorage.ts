@@ -13,6 +13,8 @@ export interface ProjectSummary {
   name: string;
   updatedAt: string;
   objectCount: number;
+  fileCount: number;
+  extensionCount: number;
 }
 
 export interface ProjectBackupRecord {
@@ -53,26 +55,36 @@ export class ProjectStorage {
     });
 
     try {
-      // Avoid synchronous multi-megabyte JSON.stringify blocking the main thread for huge scenes;
-      // IndexedDB stores the full document asynchronously while localStorage keeps a compact mirror.
+      // Avoid synchronous multi-megabyte JSON.stringify blocking the main thread or exceeding quota;
+      // IndexedDB stores the full document (including workspace assets) while localStorage keeps a compact mirror.
+      const compactFallback = () => {
+        const strippedEntries: typeof normalized.workspace.entries = {};
+        for (const [k, entry] of Object.entries(normalized.workspace.entries)) {
+          strippedEntries[k] =
+            entry.encoding === 'dataUrl'
+              ? { ...entry, content: '' }
+              : entry;
+        }
+        return JSON.stringify({
+          ...normalized,
+          sceneObjects: [],
+          embeddedExtensions: undefined,
+          workspace: { ...normalized.workspace, entries: strippedEntries },
+        });
+      };
+
       if (normalized.sceneObjects.length <= 25) {
         const serialized = JSON.stringify(normalized);
         if (serialized.length <= 512_000) {
           localStorage.setItem(AUTOSAVE_LS_KEY, serialized);
         } else {
-          localStorage.setItem(
-            AUTOSAVE_LS_KEY,
-            JSON.stringify({ ...normalized, sceneObjects: [], embeddedExtensions: undefined }),
-          );
+          localStorage.setItem(AUTOSAVE_LS_KEY, compactFallback());
         }
       } else {
-        localStorage.setItem(
-          AUTOSAVE_LS_KEY,
-          JSON.stringify({ ...normalized, sceneObjects: [], embeddedExtensions: undefined }),
-        );
+        localStorage.setItem(AUTOSAVE_LS_KEY, compactFallback());
       }
     } catch {
-      // Ignore quota errors
+      // Ignore quota errors; IndexedDB holds full copy
     }
 
     try {
@@ -159,6 +171,8 @@ export class ProjectStorage {
           name: d.name,
           updatedAt: d.updatedAt,
           objectCount: d.sceneObjects?.length ?? 0,
+          fileCount: Object.values(d.workspace?.entries ?? {}).filter((e) => e.type === 'file').length,
+          extensionCount: d.extensionStates?.length ?? 0,
         }))
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     } catch {

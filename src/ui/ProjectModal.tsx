@@ -166,7 +166,7 @@ export function ProjectModal(props: ProjectModalProps) {
                         {proj.name} {proj.id === currentProject.id ? '(Current)' : ''}
                       </div>
                       <div className="text-[11px] text-neutral-400 font-mono-tabular">
-                        {proj.objectCount} objects · {new Date(proj.updatedAt).toLocaleString()}
+                        {proj.fileCount} files · {proj.extensionCount} ext · {proj.objectCount} objects · {new Date(proj.updatedAt).toLocaleString()}
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">

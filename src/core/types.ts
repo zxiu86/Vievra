@@ -24,6 +24,21 @@ export interface SerializedFog {
   density?: number;
 }
 
+export interface WorldWorkspaceEntry {
+  path: string;
+  type: 'file' | 'folder';
+  content?: string;
+  encoding?: 'text' | 'dataUrl';
+  mimeType?: string;
+  size?: number;
+  updatedAt: number;
+}
+
+export interface WorldWorkspaceData {
+  entryFile: string | null;
+  entries: Record<string, WorldWorkspaceEntry>;
+}
+
 export interface ProjectExtensionState {
   id: string;
   version: string;
@@ -44,8 +59,9 @@ export interface ProjectDocument {
   sceneBackground: string | null;
   sceneFog: SerializedFog | null;
   sceneObjects: SerializedSceneObject[];
+  workspace: WorldWorkspaceData;
   extensionStates: ProjectExtensionState[];
-  /** Included when exporting a project bundle so extensions + resources travel with it */
+  /** Included when exporting a project bundle so connected extensions + resources travel with it */
   embeddedExtensions?: StoredExtension[];
   settings: AppSettings;
   extra?: Record<string, unknown>;

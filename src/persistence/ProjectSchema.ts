@@ -1,6 +1,19 @@
-import type { ProjectDocument, SerializedSceneObject, Vec3 } from '../core/types';
+import type {
+  ProjectDocument,
+  SerializedSceneObject,
+  Vec3,
+  WorldWorkspaceData,
+  WorldWorkspaceEntry,
+} from '../core/types';
 
-export const NOVERA_PROJECT_SCHEMA_VERSION = 2;
+export const NOVERA_PROJECT_SCHEMA_VERSION = 3;
+
+export function createEmptyWorkspace(): WorldWorkspaceData {
+  return {
+    entryFile: null,
+    entries: {},
+  };
+}
 
 export function createEmptyProjectDocument(name = 'Untitled World'): ProjectDocument {
   const now = new Date().toISOString();
@@ -18,6 +31,7 @@ export function createEmptyProjectDocument(name = 'Untitled World'): ProjectDocu
     sceneBackground: null,
     sceneFog: null,
     sceneObjects: [],
+    workspace: createEmptyWorkspace(),
     extensionStates: [],
     settings: {
       showReferenceGrid: false,
@@ -61,6 +75,49 @@ export function validateProjectDocument(raw: unknown): ProjectValidationResult {
   return { valid: errors.length === 0, errors };
 }
 
+function normalizeWorkspaceData(rawWorkspace: unknown): WorldWorkspaceData {
+  if (!rawWorkspace || typeof rawWorkspace !== 'object') {
+    return createEmptyWorkspace();
+  }
+  const ws = rawWorkspace as Record<string, unknown>;
+  const entries: Record<string, WorldWorkspaceEntry> = {};
+  if (ws.entries && typeof ws.entries === 'object') {
+    for (const [key, val] of Object.entries(ws.entries as Record<string, unknown>)) {
+      if (!val || typeof val !== 'object') continue;
+      const item = val as Partial<WorldWorkspaceEntry>;
+      const cleanPath = String(item.path || key)
+        .replace(/\\/g, '/')
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/\/{2,}/g, '/');
+      if (!cleanPath) continue;
+      const type = item.type === 'folder' ? 'folder' : 'file';
+      entries[cleanPath] = {
+        path: cleanPath,
+        type,
+        ...(type === 'file'
+          ? {
+              content: typeof item.content === 'string' ? item.content : '',
+              encoding: item.encoding === 'dataUrl' ? 'dataUrl' : 'text',
+              ...(typeof item.mimeType === 'string' ? { mimeType: item.mimeType } : {}),
+              ...(typeof item.size === 'number' ? { size: item.size } : {}),
+            }
+          : {}),
+        updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : Date.now(),
+      };
+    }
+  }
+
+  let entryFile: string | null =
+    typeof ws.entryFile === 'string' && ws.entryFile.trim()
+      ? ws.entryFile.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+      : null;
+  if (entryFile && entries[entryFile]?.type !== 'file') {
+    entryFile = null;
+  }
+
+  return { entryFile, entries };
+}
+
 export function migrateAndNormalizeProject(raw: unknown): ProjectDocument {
   const check = validateProjectDocument(raw);
   if (!check.valid) {
@@ -94,6 +151,7 @@ export function migrateAndNormalizeProject(raw: unknown): ProjectDocument {
         ? structuredClone(src.sceneFog as ProjectDocument['sceneFog'])
         : null,
     sceneObjects: structuredClone(sceneObjects),
+    workspace: normalizeWorkspaceData(src.workspace),
     extensionStates: Array.isArray(src.extensionStates)
       ? structuredClone(src.extensionStates as ProjectDocument['extensionStates'])
       : [],

@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { NoveraViewport } from './core/runtime/NoveraViewport';
-import type { AppSettings, ProjectDocument } from './core/types';
+import type {
+  AppSettings,
+  ProjectDocument,
+  ProjectExtensionState,
+  WorldWorkspaceData,
+} from './core/types';
 import { ExtensionManager } from './extensions/ExtensionManager';
 import { importExtensionFromFileList } from './extensions/ExtensionRunner';
 import { ExtensionStorage } from './extensions/ExtensionStorage';
@@ -19,11 +24,18 @@ import { ExtensionsPanel } from './ui/ExtensionsPanel';
 import { ProjectModal } from './ui/ProjectModal';
 import { SettingsModal } from './ui/SettingsModal';
 import { TopBar } from './ui/TopBar';
+import { WorldWorkspacePanel } from './ui/WorldWorkspacePanel';
+import {
+  WORLD_RUNTIME_OWNER_ID,
+  WorldRuntimeManager,
+  type WorldRuntimeState,
+} from './world/WorldRunner';
 
 export default function App() {
   const viewportMountRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<NoveraViewport | null>(null);
   const extManagerRef = useRef<ExtensionManager | null>(null);
+  const worldRuntimeRef = useRef<WorldRuntimeManager | null>(null);
   const extStorageRef = useRef(new ExtensionStorage());
   const projectStorageRef = useRef(new ProjectStorage());
 
@@ -38,9 +50,14 @@ export default function App() {
   settingsRef.current = settings;
 
   const [extensions, setExtensions] = useState<ExtensionRecord[]>([]);
+  const [worldRuntimeState, setWorldRuntimeState] = useState<WorldRuntimeState>({
+    status: 'idle',
+    entryFile: null,
+  });
   const [objectCount, setObjectCount] = useState(0);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'dirty' | 'saving'>('saved');
 
+  const [worldOpen, setWorldOpen] = useState(false);
   const [extensionsOpen, setExtensionsOpen] = useState(false);
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -51,27 +68,36 @@ export default function App() {
   const captureProjectDocument = useCallback((includeExtensions = false): ProjectDocument => {
     const vp = viewportRef.current;
     const em = extManagerRef.current;
+    const wr = worldRuntimeRef.current;
     const base = currentProjectRef.current;
 
-    const activeIds = em ? em.getActiveExtensionIds() : new Set<string>();
+    const skipOwnerIds = em ? em.getActiveExtensionIds() : new Set<string>();
+    if (wr && wr.getState().status === 'running') {
+      skipOwnerIds.add(WORLD_RUNTIME_OWNER_ID);
+    }
+
     const worldState = vp
       ? vp.exportWorldState({
           skipActiveExtensionObjects: !includeExtensions,
-          activeExtensionIds: activeIds,
+          activeExtensionIds: skipOwnerIds,
         })
       : { sceneBackground: null, sceneFog: null, sceneObjects: [] };
     const camera = vp ? vp.getCameraPose() : base.camera;
-    const exts = em ? em.getExtensions() : [];
-    const extensionStates = exts.map((e) => ({
-      id: e.manifest.id,
-      version: e.manifest.version,
-      enabled: e.status === 'active',
-    }));
+
+    const extensionStates: ProjectExtensionState[] = base.extensionStates.map((conn) => {
+      const live = em?.getExtension(conn.id);
+      if (!live) return { ...conn };
+      return {
+        id: conn.id,
+        version: live.manifest.version,
+        enabled: live.status === 'active',
+      };
+    });
 
     let embeddedExtensions: StoredExtension[] | undefined;
     if (includeExtensions && em) {
-      embeddedExtensions = exts
-        .map((e) => em.toStoredPackage(e.manifest.id))
+      embeddedExtensions = extensionStates
+        .map((conn) => em.toStoredPackage(conn.id))
         .filter((pkg): pkg is StoredExtension => pkg !== null);
     }
 
@@ -82,6 +108,7 @@ export default function App() {
       sceneBackground: worldState.sceneBackground,
       sceneFog: worldState.sceneFog,
       sceneObjects: worldState.sceneObjects,
+      workspace: base.workspace,
       extensionStates,
       embeddedExtensions,
       settings: { ...settingsRef.current },
@@ -93,6 +120,7 @@ export default function App() {
       setSaveStatus('saving');
       const doc = captureProjectDocument(reason === 'manual');
       setCurrentProject(doc);
+      currentProjectRef.current = doc;
       await projectStorageRef.current.saveProject(doc);
       if (reason === 'manual') {
         await projectStorageRef.current.saveBackup(doc, 'manual');
@@ -114,6 +142,23 @@ export default function App() {
     }, 900);
   }, [persistCurrentProject]);
 
+  const upsertConnectedExtensionState = useCallback(
+    (id: string, version: string, enabled: boolean) => {
+      const prev = currentProjectRef.current;
+      const idx = prev.extensionStates.findIndex((e) => e.id === id);
+      const nextStates = prev.extensionStates.slice();
+      if (idx >= 0) {
+        nextStates[idx] = { id, version, enabled };
+      } else {
+        nextStates.push({ id, version, enabled });
+      }
+      const nextDoc = { ...prev, extensionStates: nextStates };
+      currentProjectRef.current = nextDoc;
+      setCurrentProject(nextDoc);
+    },
+    [],
+  );
+
   useEffect(() => {
     const container = viewportMountRef.current;
     if (!container) return;
@@ -123,9 +168,11 @@ export default function App() {
 
     const viewport = new NoveraViewport(container, { showReferenceGrid: false });
     const extManager = new ExtensionManager(viewport);
+    const worldRuntime = new WorldRuntimeManager(viewport);
 
     viewportRef.current = viewport;
     extManagerRef.current = extManager;
+    worldRuntimeRef.current = worldRuntime;
 
     let countRafId = 0;
     const syncObjectCount = () => {
@@ -158,6 +205,10 @@ export default function App() {
       if (disposed) return;
       setExtensions(list);
     });
+    const unsubWorld = worldRuntime.events.on('world:status', (st) => {
+      if (disposed) return;
+      setWorldRuntimeState(st);
+    });
 
     const hydrate = async () => {
       try {
@@ -168,8 +219,15 @@ export default function App() {
           extManager.installOrReplace(pkg);
         }
 
-        const lastAutosave = projectStorageRef.current.loadLastAutosave();
+        const compactAutosave = projectStorageRef.current.loadLastAutosave();
         if (disposed) return;
+
+        const idbAutosave = compactAutosave
+          ? await projectStorageRef.current.loadProject(compactAutosave.id)
+          : null;
+        if (disposed) return;
+
+        const lastAutosave = idbAutosave ?? compactAutosave;
 
         if (lastAutosave) {
           const nextSettings = { ...lastAutosave.settings };
@@ -182,17 +240,32 @@ export default function App() {
             lastAutosave.camera.fov,
           );
 
+          let resolvedStates = lastAutosave.extensionStates;
           const enabledSet = new Set<string>();
-          if (lastAutosave.extensionStates.length > 0) {
-            for (const st of lastAutosave.extensionStates) {
+          if (resolvedStates.length > 0) {
+            for (const st of resolvedStates) {
               if (st.enabled && extManager.getExtension(st.id)) {
                 enabledSet.add(st.id);
               }
             }
           } else {
-            for (const pkg of storedExts) {
-              if (pkg.enabled) enabledSet.add(pkg.manifest.id);
-            }
+            // Backwards compatibility for legacy projects saved without extensionStates
+            resolvedStates = storedExts
+              .filter((pkg) => pkg.enabled)
+              .map((pkg) => ({
+                id: pkg.manifest.id,
+                version: pkg.manifest.version,
+                enabled: true,
+              }));
+            for (const st of resolvedStates) enabledSet.add(st.id);
+          }
+
+          const skipIds = new Set<string>(enabledSet);
+          if (
+            lastAutosave.workspace.entryFile &&
+            lastAutosave.workspace.entries[lastAutosave.workspace.entryFile]
+          ) {
+            skipIds.add(WORLD_RUNTIME_OWNER_ID);
           }
 
           viewport.restoreWorldState(
@@ -201,22 +274,55 @@ export default function App() {
               sceneFog: lastAutosave.sceneFog,
               sceneObjects: lastAutosave.sceneObjects,
             },
-            enabledSet,
+            skipIds,
           );
 
-          for (const id of enabledSet) {
+          for (const st of resolvedStates) {
             if (disposed) return;
-            await extManager.activate(id);
+            const ext = extManager.getExtension(st.id);
+            if (!ext) continue;
+            if (
+              st.version &&
+              ext.manifest.version !== st.version &&
+              ext.versions.some((v) => v.version === st.version)
+            ) {
+              await extManager.switchVersion(st.id, st.version);
+            }
+            if (st.enabled) {
+              await extManager.activate(st.id);
+            }
           }
 
-          setCurrentProject(lastAutosave);
-          currentProjectRef.current = lastAutosave;
+          const hydratedDoc = { ...lastAutosave, extensionStates: resolvedStates };
+          setCurrentProject(hydratedDoc);
+          currentProjectRef.current = hydratedDoc;
+
+          if (
+            hydratedDoc.workspace.entryFile &&
+            hydratedDoc.workspace.entries[hydratedDoc.workspace.entryFile]
+          ) {
+            await worldRuntime.run(hydratedDoc.workspace);
+          }
         } else {
+          const initialConnected: ProjectExtensionState[] = [];
           for (const pkg of storedExts) {
             if (disposed) return;
             if (pkg.enabled) {
               await extManager.activate(pkg.manifest.id);
+              initialConnected.push({
+                id: pkg.manifest.id,
+                version: pkg.manifest.version,
+                enabled: true,
+              });
             }
+          }
+          if (initialConnected.length > 0) {
+            const nextDoc = {
+              ...currentProjectRef.current,
+              extensionStates: initialConnected,
+            };
+            setCurrentProject(nextDoc);
+            currentProjectRef.current = nextDoc;
           }
         }
 
@@ -244,12 +350,15 @@ export default function App() {
         window.clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
       }
+      unsubWorld();
       unsubExt();
       viewport.controls.removeEventListener('end', onControlsEnd);
       viewport.scene.removeEventListener('childadded', onChildAdded);
       viewport.scene.removeEventListener('childremoved', onChildRemoved);
+      worldRuntime.dispose();
       extManager.clearAll();
       viewport.dispose();
+      worldRuntimeRef.current = null;
       viewportRef.current = null;
       extManagerRef.current = null;
     };
@@ -264,11 +373,49 @@ export default function App() {
     }
   };
 
+  // World Workspace handlers
+  const handleRunWorld = async (wsOverride?: WorldWorkspaceData) => {
+    const wr = worldRuntimeRef.current;
+    if (!wr) return { ok: false, error: 'Viewport runtime is not ready.' };
+    const ws = wsOverride ?? currentProjectRef.current.workspace;
+    const res = await wr.run(ws);
+    setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
+    return res;
+  };
+
+  const handleStopWorld = async () => {
+    const wr = worldRuntimeRef.current;
+    if (!wr) return;
+    await wr.stop({ entryFile: currentProjectRef.current.workspace.entryFile });
+    setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
+  };
+
+  const handleUpdateWorkspace = (
+    nextWorkspace: WorldWorkspaceData,
+    options: { runAfter?: boolean } = {},
+  ) => {
+    const nextDoc: ProjectDocument = {
+      ...currentProjectRef.current,
+      workspace: nextWorkspace,
+    };
+    currentProjectRef.current = nextDoc;
+    setCurrentProject(nextDoc);
+    scheduleAutosave();
+    if (options.runAfter) {
+      void handleRunWorld(nextWorkspace);
+    }
+  };
+
+  // Extension library & per-world connection handlers
   const handleActivateExtension = async (id: string) => {
     const em = extManagerRef.current;
     if (!em) return { ok: false, error: 'Viewport runtime is not ready.' };
     const res = await em.activate(id);
     await syncStoredExtension(id);
+    const live = em.getExtension(id);
+    if (live) {
+      upsertConnectedExtensionState(id, live.manifest.version, res.ok);
+    }
     setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
     scheduleAutosave();
     return res;
@@ -279,6 +426,59 @@ export default function App() {
     if (!em) return;
     await em.disable(id);
     await syncStoredExtension(id);
+    const live = em.getExtension(id);
+    if (live && currentProjectRef.current.extensionStates.some((e) => e.id === id)) {
+      upsertConnectedExtensionState(id, live.manifest.version, false);
+    }
+    setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
+    scheduleAutosave();
+  };
+
+  const handleConnectExtension = async (id: string, enableAfter: boolean) => {
+    const em = extManagerRef.current;
+    if (!em) return { ok: false, error: 'Viewport runtime is not ready.' };
+    const ext = em.getExtension(id);
+    if (!ext) return { ok: false, error: `Extension "${id}" not found.` };
+
+    upsertConnectedExtensionState(id, ext.manifest.version, enableAfter);
+    if (enableAfter) {
+      const res = await em.activate(id);
+      await syncStoredExtension(id);
+      const updated = em.getExtension(id);
+      if (updated) {
+        upsertConnectedExtensionState(id, updated.manifest.version, res.ok);
+      }
+      setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
+      scheduleAutosave();
+      return res;
+    }
+    scheduleAutosave();
+    return { ok: true };
+  };
+
+  const handleToggleConnectedExtension = async (id: string, enable: boolean) => {
+    if (enable) {
+      await handleActivateExtension(id);
+    } else {
+      await handleDisableExtension(id);
+    }
+  };
+
+  const handleDisconnectExtension = async (id: string) => {
+    const em = extManagerRef.current;
+    if (em && em.getExtension(id)?.status === 'active') {
+      await em.disable(id);
+      await syncStoredExtension(id);
+    }
+    // Remove only the world's connection reference; keep the extension in the reusable library
+    // and never touch any world workspace files or folders.
+    const prev = currentProjectRef.current;
+    const nextDoc = {
+      ...prev,
+      extensionStates: prev.extensionStates.filter((e) => e.id !== id),
+    };
+    currentProjectRef.current = nextDoc;
+    setCurrentProject(nextDoc);
     setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
     scheduleAutosave();
   };
@@ -288,6 +488,10 @@ export default function App() {
     if (!em) return { ok: false, error: 'Viewport runtime is not ready.' };
     const res = await em.reload(id);
     await syncStoredExtension(id);
+    const live = em.getExtension(id);
+    if (live) {
+      upsertConnectedExtensionState(id, live.manifest.version, res.ok);
+    }
     setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
     scheduleAutosave();
     return res;
@@ -298,6 +502,16 @@ export default function App() {
     if (!em) return;
     await em.remove(id);
     await extStorageRef.current.remove(id);
+    // Remove connection reference if present, without altering any world files/assets
+    const prev = currentProjectRef.current;
+    if (prev.extensionStates.some((e) => e.id === id)) {
+      const nextDoc = {
+        ...prev,
+        extensionStates: prev.extensionStates.filter((e) => e.id !== id),
+      };
+      currentProjectRef.current = nextDoc;
+      setCurrentProject(nextDoc);
+    }
     setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
     scheduleAutosave();
   };
@@ -307,6 +521,10 @@ export default function App() {
     if (!em) return { ok: false, error: 'Viewport runtime is not ready.' };
     const res = await em.switchVersion(id, version);
     await syncStoredExtension(id);
+    const live = em.getExtension(id);
+    if (live && currentProjectRef.current.extensionStates.some((e) => e.id === id)) {
+      upsertConnectedExtensionState(id, live.manifest.version, live.status === 'active');
+    }
     setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
     scheduleAutosave();
     return res;
@@ -374,6 +592,7 @@ export default function App() {
       if (options.runAfter) {
         const actRes = await em.activate(cleanId);
         await syncStoredExtension(cleanId);
+        upsertConnectedExtensionState(cleanId, normalizedManifest.version, actRes.ok);
         setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
         scheduleAutosave();
         return actRes;
@@ -389,6 +608,13 @@ export default function App() {
       options,
     );
     await syncStoredExtension(cleanId);
+    const live = em.getExtension(cleanId);
+    if (
+      live &&
+      (options.runAfter || currentProjectRef.current.extensionStates.some((e) => e.id === cleanId))
+    ) {
+      upsertConnectedExtensionState(cleanId, live.manifest.version, live.status === 'active');
+    }
     setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
     scheduleAutosave();
     return updateRes;
@@ -420,6 +646,7 @@ export default function App() {
   };
 
   const handleClearWorld = () => {
+    void worldRuntimeRef.current?.stop({ entryFile: currentProjectRef.current.workspace.entryFile });
     viewportRef.current?.clearWorld();
     setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
     scheduleAutosave();
@@ -428,8 +655,12 @@ export default function App() {
   const handleCreateNewProject = async () => {
     const em = extManagerRef.current;
     const vp = viewportRef.current;
+    const wr = worldRuntimeRef.current;
     hydratingRef.current = true;
     try {
+      if (wr) {
+        await wr.stop({ entryFile: null });
+      }
       if (em) {
         for (const ext of em.getExtensions()) {
           if (ext.status === 'active') {
@@ -461,6 +692,7 @@ export default function App() {
   const handleLoadProjectDocument = async (rawDoc: ProjectDocument) => {
     const vp = viewportRef.current;
     const em = extManagerRef.current;
+    const wr = worldRuntimeRef.current;
     if (!vp || !em) return;
 
     const doc = migrateAndNormalizeProject(rawDoc);
@@ -468,16 +700,33 @@ export default function App() {
 
     hydratingRef.current = true;
     try {
+      if (wr) {
+        await wr.stop({ entryFile: null });
+      }
       for (const ext of em.getExtensions()) {
         if (ext.status === 'active') {
           await em.disable(ext.manifest.id);
         }
       }
+      vp.clearWorld();
 
       if (doc.embeddedExtensions) {
         for (const pkg of doc.embeddedExtensions) {
-          em.installOrReplace(pkg);
-          await syncStoredExtension(pkg.manifest.id);
+          const existing = em.getExtension(pkg.manifest.id);
+          if (!existing) {
+            em.installOrReplace(pkg);
+            await syncStoredExtension(pkg.manifest.id);
+          } else {
+            // Merge missing version snapshots without clobbering user's newer local files
+            const refState = doc.extensionStates.find((s) => s.id === pkg.manifest.id);
+            if (
+              refState &&
+              !existing.versions.some((v) => v.version === refState.version)
+            ) {
+              em.installOrReplace(pkg);
+              await syncStoredExtension(pkg.manifest.id);
+            }
+          }
         }
       }
 
@@ -487,11 +736,14 @@ export default function App() {
       vp.applySettings(nextSettings);
       vp.setCameraPose(doc.camera.position, doc.camera.target, doc.camera.fov);
 
-      const activeIds = new Set<string>();
+      const skipIds = new Set<string>();
       for (const st of doc.extensionStates) {
         if (st.enabled && em.getExtension(st.id)) {
-          activeIds.add(st.id);
+          skipIds.add(st.id);
         }
+      }
+      if (doc.workspace.entryFile && doc.workspace.entries[doc.workspace.entryFile]) {
+        skipIds.add(WORLD_RUNTIME_OWNER_ID);
       }
 
       vp.restoreWorldState(
@@ -500,7 +752,7 @@ export default function App() {
           sceneFog: doc.sceneFog,
           sceneObjects: doc.sceneObjects,
         },
-        activeIds,
+        skipIds,
       );
 
       for (const st of doc.extensionStates) {
@@ -521,6 +773,11 @@ export default function App() {
 
       setCurrentProject(doc);
       currentProjectRef.current = doc;
+
+      if (wr && doc.workspace.entryFile && doc.workspace.entries[doc.workspace.entryFile]) {
+        await wr.run(doc.workspace);
+      }
+
       setObjectCount(vp.getUserObjectCount());
       await projectStorageRef.current.saveProject(doc);
       setSaveStatus('saved');
@@ -552,6 +809,7 @@ export default function App() {
       data-object-count={objectCount}
       data-extension-count={extensions.length}
       data-active-extension-count={activeExtensionCount}
+      data-world-status={worldRuntimeState.status}
       className="h-dvh w-screen overflow-hidden flex flex-col bg-[#090b10] text-neutral-100"
     >
       <TopBar
@@ -560,8 +818,23 @@ export default function App() {
         onOpenProjects={() => setProjectsOpen(true)}
         onResetCamera={() => viewportRef.current?.resetCamera()}
         onOpenSettings={() => setSettingsOpen(true)}
+        worldOpen={worldOpen}
+        onToggleWorld={() => {
+          setWorldOpen((v) => {
+            const next = !v;
+            if (next) setExtensionsOpen(false);
+            return next;
+          });
+        }}
+        worldRunning={worldRuntimeState.status === 'running'}
         extensionsOpen={extensionsOpen}
-        onToggleExtensions={() => setExtensionsOpen((v) => !v)}
+        onToggleExtensions={() => {
+          setExtensionsOpen((v) => {
+            const next = !v;
+            if (next) setWorldOpen(false);
+            return next;
+          });
+        }}
         activeExtensionCount={activeExtensionCount}
       />
 
@@ -569,24 +842,59 @@ export default function App() {
         <main className="flex-1 relative min-w-0 min-h-0 bg-[#090b10]">
           <div ref={viewportMountRef} className="w-full h-full" />
 
-          {objectCount === 0 && !extensionsOpen && (
+          {objectCount === 0 && !worldOpen && !extensionsOpen && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
               <div className="pointer-events-auto max-w-xs text-center space-y-2.5 bg-[#0f131c]/85 border border-white/[0.08] rounded-lg px-4 py-3.5">
                 <p className="text-xs font-medium text-neutral-200">Empty 3D World</p>
                 <p className="text-xs text-neutral-400 leading-relaxed">
-                  Everything in NOVERA is created through JavaScript and native Three.js extensions.
+                  Build with your own World Workspace files and scripts, or connect reusable Three.js extensions.
                 </p>
-                <button
-                  type="button"
-                  onClick={() => setExtensionsOpen(true)}
-                  className="min-h-[40px] sm:min-h-[32px] px-3.5 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white"
-                >
-                  Open Extensions
-                </button>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorldOpen(true);
+                      setExtensionsOpen(false);
+                    }}
+                    className="min-h-[40px] sm:min-h-[32px] px-3.5 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white"
+                  >
+                    Open World
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExtensionsOpen(true);
+                      setWorldOpen(false);
+                    }}
+                    className="min-h-[40px] sm:min-h-[32px] px-3.5 rounded-md bg-[#1a202e] hover:bg-[#232b3d] border border-white/12 text-xs font-medium text-neutral-100"
+                  >
+                    Extensions
+                  </button>
+                </div>
               </div>
             </div>
           )}
         </main>
+
+        <WorldWorkspacePanel
+          open={worldOpen}
+          onClose={() => setWorldOpen(false)}
+          workspace={currentProject.workspace}
+          worldRuntime={worldRuntimeState}
+          onUpdateWorkspace={handleUpdateWorkspace}
+          onRunWorld={() => handleRunWorld()}
+          onStopWorld={handleStopWorld}
+          connectedExtensions={currentProject.extensionStates}
+          installedExtensions={extensions}
+          onConnectExtension={handleConnectExtension}
+          onToggleConnectedExtension={handleToggleConnectedExtension}
+          onDisconnectExtension={handleDisconnectExtension}
+          onSwitchConnectedVersion={handleSwitchVersion}
+          onOpenExtensionsLibrary={() => {
+            setWorldOpen(false);
+            setExtensionsOpen(true);
+          }}
+        />
 
         <ExtensionsPanel
           open={extensionsOpen}
@@ -609,7 +917,11 @@ export default function App() {
         storage={projectStorageRef.current}
         currentProject={currentProject}
         onRenameProject={(name) => {
-          setCurrentProject((prev) => ({ ...prev, name }));
+          setCurrentProject((prev) => {
+            const next = { ...prev, name };
+            currentProjectRef.current = next;
+            return next;
+          });
           scheduleAutosave();
         }}
         onSaveNow={() => persistCurrentProject('manual')}

@@ -131,6 +131,8 @@ export class NoveraViewport {
   private shaderPrepTimerId: number | null = null;
   private shaderPrepPending = false;
   private lastDomAttrSyncMs = 0;
+  private lastSyncedDrawCalls = -1;
+  private lastSyncedTriangles = -1;
 
   private worldMutationVersion = 0;
   private cachedExportVersion = -1;
@@ -172,6 +174,7 @@ export class NoveraViewport {
       antialias: !this.isSoftwareGl,
       powerPreference: 'high-performance',
       stencil: false,
+      preserveDrawingBuffer: true,
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -627,60 +630,6 @@ export class NoveraViewport {
       this.renderer.shadowMap.needsUpdate = updateShadowsThisFrame;
     }
 
-    // Skip camera-frustum group culling on frames where shadow maps regenerate so offscreen shadow casters stay intact
-    this.spatialOptimizer.preRender(this.camera, true, !updateShadowsThisFrame);
-    const renderStartMs = performance.now();
-
-    try {
-      this.renderer.render(this.scene, this.camera);
-    } finally {
-      this.spatialOptimizer.postRender();
-    }
-
-    const renderEndMs = performance.now();
-
-    const spatialStats = this.spatialOptimizer.getStats();
-    const info = this.renderer.info;
-    const intervalMs = this.perfMonitor.recordFrame({
-      nowMs: frameStartMs,
-      cpuWorkMs: renderStartMs - frameStartMs,
-      renderSubmitMs: renderEndMs - renderStartMs,
-      drawCalls: info.render.calls,
-      triangles: info.render.triangles,
-      lines: info.render.lines,
-      points: info.render.points,
-      geometries: info.memory.geometries,
-      textures: info.memory.textures,
-      programs: info.programs?.length ?? 0,
-      instancedProxies: spatialStats.instancedProxies,
-      batchedProxies: spatialStats.batchedProxies,
-      batchedSourceMeshes: spatialStats.batchedSourceMeshes,
-      culledGroups: spatialStats.culledGroups,
-      shadowMapSkipped: this.renderer.shadowMap.enabled && !updateShadowsThisFrame,
-      continuous: hasUpdates || Boolean(controlsMoved && this.controls.enableDamping),
-    });
-
-    if (intervalMs !== null && !this.isSoftwareGl) {
-      const nextDpr = this.resolutionController.recordFrame(intervalMs);
-      if (nextDpr !== null) {
-        this.renderer.setPixelRatio(nextDpr);
-        this.perfMonitor.setPixelRatio(nextDpr);
-      }
-    }
-
-    if (renderEndMs - this.lastDomAttrSyncMs >= 500) {
-      this.lastDomAttrSyncMs = renderEndMs;
-      const diag = this.perfMonitor.getDiagnostics();
-      const canvas = this.renderer.domElement;
-      canvas.setAttribute('data-draw-calls', String(diag.drawCalls));
-      canvas.setAttribute('data-triangles', String(diag.triangles));
-      canvas.setAttribute('data-fps', String(diag.fps));
-      canvas.setAttribute('data-dpr', String(diag.pixelRatio));
-      canvas.setAttribute('data-bottleneck', diag.bottleneck);
-      canvas.setAttribute('data-instanced-proxies', String(diag.instancedProxies));
-      canvas.setAttribute('data-batched-proxies', String(diag.batchedProxies));
-    }
-
     const finish = () => {
       this.renderBusy = false;
       if (this.renderDirty && !this.disposed) {
@@ -688,10 +637,75 @@ export class NoveraViewport {
       }
     };
 
-    if (this.isSoftwareGl) {
-      this.afterDraw(finish);
-    } else {
+    try {
+      // Skip camera-frustum group culling on frames where shadow maps regenerate so offscreen shadow casters stay intact
+      this.spatialOptimizer.preRender(this.camera, true, !updateShadowsThisFrame);
+      const renderStartMs = performance.now();
+
+      try {
+        this.renderer.render(this.scene, this.camera);
+      } finally {
+        this.spatialOptimizer.postRender();
+      }
+
+      const renderEndMs = performance.now();
+
+      const spatialStats = this.spatialOptimizer.getStats();
+      const info = this.renderer.info;
+      const intervalMs = this.perfMonitor.recordFrame({
+        nowMs: frameStartMs,
+        cpuWorkMs: renderStartMs - frameStartMs,
+        renderSubmitMs: renderEndMs - renderStartMs,
+        drawCalls: info.render.calls,
+        triangles: info.render.triangles,
+        lines: info.render.lines,
+        points: info.render.points,
+        geometries: info.memory.geometries,
+        textures: info.memory.textures,
+        programs: info.programs?.length ?? 0,
+        instancedProxies: spatialStats.instancedProxies,
+        batchedProxies: spatialStats.batchedProxies,
+        batchedSourceMeshes: spatialStats.batchedSourceMeshes,
+        culledGroups: spatialStats.culledGroups,
+        shadowMapSkipped: this.renderer.shadowMap.enabled && !updateShadowsThisFrame,
+        continuous: hasUpdates || Boolean(controlsMoved && this.controls.enableDamping),
+      });
+
+      if (intervalMs !== null && !this.isSoftwareGl) {
+        const nextDpr = this.resolutionController.recordFrame(intervalMs);
+        if (nextDpr !== null) {
+          this.renderer.setPixelRatio(nextDpr);
+          this.perfMonitor.setPixelRatio(nextDpr);
+        }
+      }
+
+      if (
+        renderEndMs - this.lastDomAttrSyncMs >= 500 ||
+        info.render.calls !== this.lastSyncedDrawCalls ||
+        info.render.triangles !== this.lastSyncedTriangles
+      ) {
+        this.lastDomAttrSyncMs = renderEndMs;
+        this.lastSyncedDrawCalls = info.render.calls;
+        this.lastSyncedTriangles = info.render.triangles;
+        const diag = this.perfMonitor.getDiagnostics();
+        const canvas = this.renderer.domElement;
+        canvas.setAttribute('data-draw-calls', String(diag.drawCalls));
+        canvas.setAttribute('data-triangles', String(diag.triangles));
+        canvas.setAttribute('data-fps', String(diag.fps));
+        canvas.setAttribute('data-dpr', String(diag.pixelRatio));
+        canvas.setAttribute('data-bottleneck', diag.bottleneck);
+        canvas.setAttribute('data-instanced-proxies', String(diag.instancedProxies));
+        canvas.setAttribute('data-batched-proxies', String(diag.batchedProxies));
+      }
+
+      if (this.isSoftwareGl) {
+        this.afterDraw(finish);
+      } else {
+        finish();
+      }
+    } catch (err) {
       finish();
+      throw err;
     }
   }
 

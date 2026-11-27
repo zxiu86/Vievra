@@ -11,8 +11,20 @@ import {
 import type { ExtensionManifest, StoredExtension } from '../extensions/ExtensionTypes';
 import {
   createEmptyProjectDocument,
+  createEmptyWorkspace,
   migrateAndNormalizeProject,
 } from '../persistence/ProjectSchema';
+import {
+  buildWorkspaceTree,
+  createWorkspaceFile,
+  createWorkspaceFolder,
+  deleteWorkspaceEntry,
+  getEntryCandidateFiles,
+  renameWorkspaceEntry,
+  setWorkspaceEntryFile,
+  updateWorkspaceFileContent,
+} from '../world/workspaceLogic';
+import { compileWorldWorkspace, WorldRuntimeManager } from '../world/WorldRunner';
 
 function createHeadlessViewportStub() {
   const scene = new THREE.Scene();
@@ -440,4 +452,209 @@ test('codeEditorEngine indexes 5,000 lines cleanly, slices virtual windows, and 
   const hugeTokens = tokenizeCodeLine(hugeLine, 'js');
   assert.equal(hugeTokens.length, 1);
 });
+
+test('workspaceLogic supports arbitrary folders, files, rename, delete, tree sorting, and entry tracking', () => {
+  let ws = createEmptyWorkspace();
+  assert.equal(ws.entryFile, null);
+
+  // User creates arbitrary folders and nested files with no forced structure
+  const f1 = createWorkspaceFolder(ws, 'my-district/towers');
+  assert.equal(f1.ok, true);
+  if (!f1.ok) return;
+  ws = f1.workspace;
+  assert.equal(ws.entries['my-district']?.type, 'folder');
+  assert.equal(ws.entries['my-district/towers']?.type, 'folder');
+
+  const mainRes = createWorkspaceFile(ws, 'main.js', { content: '// entry' });
+  assert.equal(mainRes.ok, true);
+  if (!mainRes.ok) return;
+  ws = mainRes.workspace;
+  assert.equal(ws.entryFile, 'main.js');
+
+  const helperRes = createWorkspaceFile(ws, 'my-district/towers/spire.js', {
+    content: 'export const h = 12;',
+  });
+  assert.equal(helperRes.ok, true);
+  if (!helperRes.ok) return;
+  ws = helperRes.workspace;
+
+  const texRes = createWorkspaceFile(ws, 'textures/brick.png', {
+    content: 'data:image/png;base64,iVBORw0KGgo=',
+    encoding: 'dataUrl',
+    mimeType: 'image/png',
+    size: 16,
+  });
+  assert.equal(texRes.ok, true);
+  if (!texRes.ok) return;
+  ws = texRes.workspace;
+
+  // Set custom entry file inside folder, then rename the folder and verify entryFile follows automatically
+  ws = setWorkspaceEntryFile(ws, 'my-district/towers/spire.js');
+  assert.equal(ws.entryFile, 'my-district/towers/spire.js');
+
+  const renamedFolder = renameWorkspaceEntry(ws, 'my-district', 'downtown');
+  assert.equal(renamedFolder.ok, true);
+  if (!renamedFolder.ok) return;
+  ws = renamedFolder.workspace;
+  assert.equal(ws.entries['my-district'], undefined);
+  assert.equal(ws.entries['downtown/towers/spire.js']?.type, 'file');
+  assert.equal(ws.entryFile, 'downtown/towers/spire.js');
+
+  // Cannot move folder into itself
+  const invalidMove = renameWorkspaceEntry(ws, 'downtown', 'downtown/nested');
+  assert.equal(invalidMove.ok, false);
+
+  // Tree builds folders first, sorted cleanly
+  const tree = buildWorkspaceTree(ws.entries);
+  assert.equal(tree[0].name, 'downtown');
+  assert.equal(tree[1].name, 'textures');
+  assert.equal(tree[2].name, 'main.js');
+
+  assert.deepEqual(getEntryCandidateFiles(ws), ['downtown/towers/spire.js', 'main.js']);
+
+  // Deleting folder removes descendants and clears entryFile if inside
+  ws = deleteWorkspaceEntry(ws, 'downtown');
+  assert.equal(ws.entries['downtown/towers/spire.js'], undefined);
+  assert.equal(ws.entryFile, null);
+  assert.equal(ws.entries['main.js']?.type, 'file');
+});
+
+test('WorldRunner compiles entry scripts with relative JS/JSON/Three imports and isolates runtime from extensions', async () => {
+  const viewport = createHeadlessViewportStub();
+  const worldRuntime = new WorldRuntimeManager(viewport);
+  const extManager = new ExtensionManager(viewport);
+
+  let ws = createEmptyWorkspace();
+  ws = createWorkspaceFile(ws, 'config/city.json', { content: '{"height": 9}' }).ok
+    ? (createWorkspaceFile(ws, 'config/city.json', { content: '{"height": 9}' }) as { ok: true; workspace: typeof ws }).workspace
+    : ws;
+  const partRes = createWorkspaceFile(ws, 'parts/tower.js', {
+    content: `
+      import * as THREE from 'three';
+      import cfg from '../config/city.json';
+      export function createTower() {
+        const mesh = new THREE.Mesh(
+          new THREE.BoxGeometry(1, cfg.height, 1),
+          new THREE.MeshStandardMaterial({ color: 0xffffff })
+        );
+        mesh.name = 'WorldTower';
+        return mesh;
+      }
+    `,
+  });
+  assert.equal(partRes.ok, true);
+  if (!partRes.ok) return;
+  ws = partRes.workspace;
+
+  const entryRes = createWorkspaceFile(ws, 'boot.mjs', {
+    content: `
+      import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+      import { createTower } from './parts/tower.js';
+      export function activate({ scene, onUpdate }) {
+        if (typeof GLTFLoader !== 'function') throw new Error('Missing GLTFLoader');
+        const tower = createTower();
+        scene.add(tower);
+        onUpdate((dt) => {
+          tower.rotation.y += dt;
+        });
+      }
+    `,
+  });
+  assert.equal(entryRes.ok, true);
+  if (!entryRes.ok) return;
+  ws = setWorkspaceEntryFile(entryRes.workspace, 'boot.mjs');
+
+  const compiled = compileWorldWorkspace(ws);
+  assert.equal(compiled.ok, true);
+
+  // Also activate an independent extension in the same viewport
+  extManager.installOrReplace({
+    manifest: {
+      id: 'ext.beacon',
+      name: 'Beacon',
+      version: '1.0.0',
+      author: 'User',
+      description: 'Independent extension',
+      entry: 'index.js',
+    },
+    files: {
+      'index.js': {
+        path: 'index.js',
+        kind: 'js',
+        updatedAt: Date.now(),
+        content: `
+          export function activate({ THREE, scene }) {
+            const beacon = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+            beacon.name = 'ExtBeacon';
+            scene.add(beacon);
+          }
+        `,
+      },
+    },
+    versions: [],
+    enabled: false,
+    updatedAt: Date.now(),
+  });
+  await extManager.activate('ext.beacon');
+
+  const runRes = await worldRuntime.run(ws);
+  assert.equal(runRes.ok, true);
+  assert.equal(worldRuntime.getState().status, 'running');
+  assert.equal(viewport.scene.children.some((c) => c.name === 'WorldTower'), true);
+  assert.equal(viewport.scene.children.some((c) => c.name === 'ExtBeacon'), true);
+
+  // Removing extension leaves world files and world-created objects completely untouched
+  await extManager.remove('ext.beacon');
+  assert.equal(ws.entries['boot.mjs']?.type, 'file');
+  assert.equal(viewport.scene.children.some((c) => c.name === 'WorldTower'), true);
+
+  // Updating world script and re-running cleans up previous world run without duplicating WorldTower
+  ws = updateWorkspaceFileContent(
+    ws,
+    'config/city.json',
+    '{"height": 15}',
+  );
+  const reloadRes = await worldRuntime.run(ws);
+  assert.equal(reloadRes.ok, true);
+  const towers = viewport.scene.children.filter((c) => c.name === 'WorldTower');
+  assert.equal(towers.length, 1);
+
+  await worldRuntime.stop();
+  assert.equal(viewport.scene.children.filter((c) => c.name === 'WorldTower').length, 0);
+});
+
+test('ProjectSchema preserves world workspace folders, binary assets, entry file, and connected extension versions', () => {
+  const doc = createEmptyProjectDocument('Harbor City');
+  let ws = doc.workspace;
+  const f1 = createWorkspaceFile(ws, 'scripts/harbor.js', {
+    content: 'export function activate() {}',
+    autoSelectEntry: true,
+  });
+  assert.equal(f1.ok, true);
+  if (!f1.ok) return;
+  ws = f1.workspace;
+
+  const f2 = createWorkspaceFile(ws, 'models/ship.glb', {
+    content: 'data:model/gltf-binary;base64,Z2xURg==',
+    encoding: 'dataUrl',
+    mimeType: 'model/gltf-binary',
+    size: 4,
+  });
+  assert.equal(f2.ok, true);
+  if (!f2.ok) return;
+  ws = f2.workspace;
+
+  doc.workspace = ws;
+  doc.extensionStates = [{ id: 'ext.lighting', version: '2.1.0', enabled: true }];
+
+  const roundTrip = migrateAndNormalizeProject(JSON.parse(JSON.stringify(doc)));
+  assert.equal(roundTrip.workspace.entryFile, 'scripts/harbor.js');
+  assert.equal(roundTrip.workspace.entries['scripts']?.type, 'folder');
+  assert.equal(roundTrip.workspace.entries['models/ship.glb']?.encoding, 'dataUrl');
+  assert.equal(roundTrip.workspace.entries['models/ship.glb']?.content, 'data:model/gltf-binary;base64,Z2xURg==');
+  assert.deepEqual(roundTrip.extensionStates, [
+    { id: 'ext.lighting', version: '2.1.0', enabled: true },
+  ]);
+});
+
 
