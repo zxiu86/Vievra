@@ -53,7 +53,24 @@ export class ProjectStorage {
     });
 
     try {
-      localStorage.setItem(AUTOSAVE_LS_KEY, JSON.stringify(normalized));
+      // Avoid synchronous multi-megabyte JSON.stringify blocking the main thread for huge scenes;
+      // IndexedDB stores the full document asynchronously while localStorage keeps a compact mirror.
+      if (normalized.sceneObjects.length <= 25) {
+        const serialized = JSON.stringify(normalized);
+        if (serialized.length <= 512_000) {
+          localStorage.setItem(AUTOSAVE_LS_KEY, serialized);
+        } else {
+          localStorage.setItem(
+            AUTOSAVE_LS_KEY,
+            JSON.stringify({ ...normalized, sceneObjects: [], embeddedExtensions: undefined }),
+          );
+        }
+      } else {
+        localStorage.setItem(
+          AUTOSAVE_LS_KEY,
+          JSON.stringify({ ...normalized, sceneObjects: [], embeddedExtensions: undefined }),
+        );
+      }
     } catch {
       // Ignore quota errors
     }

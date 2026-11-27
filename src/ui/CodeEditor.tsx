@@ -1,6 +1,13 @@
 import { Indent } from 'lucide-react';
-import { useMemo, useRef } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ExtensionFileKind } from '../extensions/ExtensionTypes';
+import {
+  computeVirtualWindow,
+  getCursorLineCol,
+  getLineSlice,
+  indexDocumentLines,
+  tokenizeCodeLine,
+} from './codeEditorEngine';
 
 interface CodeEditorProps {
   value: string;
@@ -10,142 +17,188 @@ interface CodeEditorProps {
   testId?: string;
 }
 
-interface Token {
-  text: string;
-  className: string;
-}
+const PADDING_TOP = 12;
+const PADDING_X = 12;
+const PADDING_BOTTOM = 36;
+const OVERSCAN_LINES = 14;
 
-const JS_KEYWORDS = new Set([
-  'async',
-  'await',
-  'break',
-  'case',
-  'catch',
-  'class',
-  'const',
-  'continue',
-  'default',
-  'delete',
-  'else',
-  'export',
-  'extends',
-  'false',
-  'finally',
-  'for',
-  'from',
-  'function',
-  'if',
-  'import',
-  'in',
-  'instanceof',
-  'let',
-  'new',
-  'null',
-  'of',
-  'return',
-  'static',
-  'super',
-  'switch',
-  'this',
-  'throw',
-  'true',
-  'try',
-  'typeof',
-  'undefined',
-  'var',
-  'void',
-  'while',
-  'yield',
-]);
-
-const RUNTIME_GLOBALS = new Set([
-  'THREE',
-  'scene',
-  'camera',
-  'renderer',
-  'controls',
-  'files',
-  'onUpdate',
-  'onDispose',
-  'Math',
-  'console',
-  'Promise',
-  'Array',
-  'Object',
-  'Map',
-  'Set',
-]);
-
-function tokenizeLine(line: string, kind: ExtensionFileKind): Token[] {
-  if (kind === 'text') {
-    return [{ text: line, className: 'text-neutral-200' }];
-  }
-
-  const tokens: Token[] = [];
-  const pattern =
-    /(\/\/.*$|\/\*[\s\S]*?\*\/|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_$][\w$]*\b)/g;
-
-  let lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = pattern.exec(line)) !== null) {
-    if (m.index > lastIndex) {
-      tokens.push({ text: line.slice(lastIndex, m.index), className: 'text-neutral-400' });
-    }
-    const word = m[0];
-    if (word.startsWith('//') || word.startsWith('/*')) {
-      tokens.push({ text: word, className: 'text-neutral-500 italic' });
-    } else if (word.startsWith("'") || word.startsWith('"') || word.startsWith('`')) {
-      tokens.push({
-        text: word,
-        className: kind === 'json' ? 'text-sky-300' : 'text-emerald-300',
-      });
-    } else if (/^(0x|\d)/.test(word)) {
-      tokens.push({ text: word, className: 'text-amber-300' });
-    } else if (JS_KEYWORDS.has(word)) {
-      tokens.push({ text: word, className: 'text-violet-400 font-medium' });
-    } else if (RUNTIME_GLOBALS.has(word)) {
-      tokens.push({ text: word, className: 'text-sky-400' });
-    } else {
-      tokens.push({ text: word, className: 'text-neutral-100' });
-    }
-    lastIndex = pattern.lastIndex;
-  }
-
-  if (lastIndex < line.length) {
-    tokens.push({ text: line.slice(lastIndex), className: 'text-neutral-400' });
-  }
-  return tokens;
-}
-
-export function CodeEditor({ value, onChange, kind, fileName, testId }: CodeEditorProps) {
+export const CodeEditor = memo(function CodeEditor({
+  value,
+  onChange,
+  kind,
+  fileName,
+  testId,
+}: CodeEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const overlayInnerRef = useRef<HTMLPreElement | null>(null);
+  const gutterInnerRef = useRef<HTMLDivElement | null>(null);
 
-  const lines = useMemo(() => value.split('\n'), [value]);
-  const highlightedLines = useMemo(
-    () => lines.map((line) => tokenizeLine(line, kind)),
-    [lines, kind],
+  const [isMobileSize, setIsMobileSize] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false,
+  );
+  const [viewportHeight, setViewportHeight] = useState<number>(420);
+  const [scrollTop, setScrollTop] = useState<number>(0);
+  const [cursor, setCursor] = useState<{ line: number; col: number }>({ line: 1, col: 1 });
+
+  const scrollPosRef = useRef<{ top: number; left: number }>({ top: 0, left: 0 });
+  const offsetYRef = useRef<number>(0);
+
+  const fontSize = isMobileSize ? 16 : 13;
+  const lineHeight = isMobileSize ? 24 : 20;
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const sync = () => setIsMobileSize(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateSize = () => {
+      const h = el.clientHeight;
+      if (h > 0) setViewportHeight(h);
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Reset scroll when switching files
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (el) {
+      el.scrollTop = 0;
+      el.scrollLeft = 0;
+    }
+    scrollPosRef.current = { top: 0, left: 0 };
+    setScrollTop(0);
+    setCursor({ line: 1, col: 1 });
+  }, [fileName]);
+
+  const lineIndex = useMemo(() => indexDocumentLines(value), [value]);
+
+  const virtualWindow = useMemo(
+    () =>
+      computeVirtualWindow(
+        lineIndex.lineCount,
+        scrollTop,
+        viewportHeight,
+        lineHeight,
+        OVERSCAN_LINES,
+      ),
+    [lineIndex.lineCount, scrollTop, viewportHeight, lineHeight],
   );
 
-  const insertTextAtCursor = (snippet: string) => {
+  offsetYRef.current = virtualWindow.offsetY;
+
+  const visibleLines = useMemo(() => {
+    const rows: Array<{
+      lineNumber: number;
+      tokens: ReturnType<typeof tokenizeCodeLine>;
+    }> = [];
+    for (let i = virtualWindow.startLine; i < virtualWindow.endLine; i++) {
+      const rawLine = getLineSlice(value, lineIndex, i);
+      rows.push({
+        lineNumber: i + 1,
+        tokens: tokenizeCodeLine(rawLine, kind),
+      });
+    }
+    return rows;
+  }, [value, lineIndex, virtualWindow.startLine, virtualWindow.endLine, kind]);
+
+  const syncOverlayTransform = useCallback((top: number, left: number, offsetY: number) => {
+    if (overlayInnerRef.current) {
+      overlayInnerRef.current.style.transform = `translate3d(${PADDING_X - left}px, ${
+        PADDING_TOP + offsetY - top
+      }px, 0)`;
+    }
+    if (gutterInnerRef.current) {
+      gutterInnerRef.current.style.transform = `translate3d(0, ${
+        PADDING_TOP + offsetY - top
+      }px, 0)`;
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    const top = el ? el.scrollTop : scrollPosRef.current.top;
+    const left = el ? el.scrollLeft : scrollPosRef.current.left;
+    scrollPosRef.current = { top, left };
+    syncOverlayTransform(top, left, virtualWindow.offsetY);
+  }, [virtualWindow.offsetY, syncOverlayTransform, value, lineHeight]);
+
+  const handleScroll = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
-    const start = el.selectionStart ?? value.length;
-    const end = el.selectionEnd ?? value.length;
-    const next = value.slice(0, start) + snippet + value.slice(end);
-    onChange(next);
-    requestAnimationFrame(() => {
-      el.focus();
-      el.setSelectionRange(start + snippet.length, start + snippet.length);
-    });
-  };
+    const top = el.scrollTop;
+    const left = el.scrollLeft;
+    scrollPosRef.current = { top, left };
+    syncOverlayTransform(top, left, offsetYRef.current);
+
+    // Only trigger React virtualization re-slice when approaching the overscan edge
+    const firstVisible = Math.floor(top / lineHeight);
+    const lastVisible = Math.ceil((top + Math.max(lineHeight, el.clientHeight)) / lineHeight);
+    const edgeMargin = 4;
+    if (
+      (virtualWindow.startLine > 0 && firstVisible - edgeMargin < virtualWindow.startLine) ||
+      (virtualWindow.endLine < lineIndex.lineCount &&
+        lastVisible + edgeMargin > virtualWindow.endLine)
+    ) {
+      setScrollTop(top);
+    }
+  }, [lineHeight, virtualWindow.startLine, virtualWindow.endLine, lineIndex.lineCount, syncOverlayTransform]);
+
+  const updateCursorFromSelection = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const pos = el.selectionStart ?? 0;
+    const nextCursor = getCursorLineCol(lineIndex, pos);
+    setCursor((prev) =>
+      prev.line === nextCursor.line && prev.col === nextCursor.col ? prev : nextCursor,
+    );
+  }, [lineIndex]);
+
+  const insertTextAtCursor = useCallback(
+    (snippet: string) => {
+      const el = textareaRef.current;
+      if (!el) return;
+      const start = el.selectionStart ?? value.length;
+      const end = el.selectionEnd ?? value.length;
+      const next = value.slice(0, start) + snippet + value.slice(end);
+      onChange(next);
+      requestAnimationFrame(() => {
+        el.focus();
+        el.setSelectionRange(start + snippet.length, start + snippet.length);
+      });
+    },
+    [value, onChange],
+  );
+
+  const gutterDigits = Math.max(2, String(lineIndex.lineCount).length);
+  const gutterWidth = Math.max(44, gutterDigits * 9 + 20);
 
   return (
-    <div className="flex-1 flex flex-col min-h-[220px] bg-[#090b10] border border-white/12 rounded-md overflow-hidden">
+    <div
+      data-testid="code-editor-container"
+      data-line-count={lineIndex.lineCount}
+      data-rendered-lines={visibleLines.length}
+      className="flex-1 flex flex-col min-h-0 bg-[#090b10] border border-white/12 rounded-md overflow-hidden"
+    >
       {/* Compact Editor Bar */}
       <div className="h-9 px-2.5 bg-[#0f1219] border-b border-white/[0.07] flex items-center justify-between gap-2 shrink-0">
-        <span className="text-[11px] font-mono-tabular text-neutral-300 truncate">
-          {fileName} · {lines.length} lines
-        </span>
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-[11px] font-mono-tabular text-neutral-200 truncate">
+            {fileName}
+          </span>
+          <span className="text-[11px] font-mono-tabular text-neutral-500 shrink-0">
+            {lineIndex.lineCount} lines · Ln {cursor.line}, Col {cursor.col}
+          </span>
+        </div>
         <button
           type="button"
           onClick={() => insertTextAtCursor('  ')}
@@ -157,43 +210,110 @@ export function CodeEditor({ value, onChange, kind, fileName, testId }: CodeEdit
         </button>
       </div>
 
-      {/* Synchronized Line Numbers + Syntax Highlighting + Caret Textarea */}
-      <div className="flex-1 overflow-auto flex font-mono-tabular text-base md:text-[13px] leading-[24px] md:leading-[20px]">
+      {/* Virtualized Line Gutter + Single-Scroller Textarea + Synchronized Highlight Overlay */}
+      <div className="flex-1 flex min-h-0 relative overflow-hidden">
+        {/* Line Number Gutter */}
         <div
           aria-hidden="true"
-          className="select-none text-right pr-2.5 pl-2 py-3 text-neutral-600 bg-[#0b0d13] border-r border-white/[0.06] shrink-0"
+          data-testid="code-editor-gutter"
+          style={{
+            width: `${gutterWidth}px`,
+            fontSize: `${fontSize}px`,
+            lineHeight: `${lineHeight}px`,
+          }}
+          className="relative overflow-hidden select-none bg-[#0b0d13] border-r border-white/[0.06] shrink-0 font-mono-tabular"
         >
-          {lines.map((_, idx) => (
-            <div key={idx}>{idx + 1}</div>
-          ))}
-        </div>
-
-        <div className="relative grid flex-1 min-w-0">
-          <pre
-            aria-hidden="true"
-            className="col-start-1 row-start-1 m-0 p-3 whitespace-pre pointer-events-none select-none min-h-full min-w-full"
+          <div
+            ref={gutterInnerRef}
+            className="absolute left-0 right-0 top-0 pr-2.5 pl-1.5 text-right will-change-transform"
           >
-            {highlightedLines.map((tokens, i) => (
-              <div key={i} className="min-h-[24px] md:min-h-[20px]">
-                {tokens.length === 0 ? (
-                  <span> </span>
-                ) : (
-                  tokens.map((tok, j) => (
-                    <span key={j} className={tok.className}>
-                      {tok.text}
-                    </span>
-                  ))
-                )}
+            {visibleLines.map((row) => (
+              <div
+                key={row.lineNumber}
+                style={{ height: `${lineHeight}px`, lineHeight: `${lineHeight}px` }}
+                className={
+                  row.lineNumber === cursor.line
+                    ? 'text-neutral-200'
+                    : 'text-neutral-600'
+                }
+              >
+                {row.lineNumber}
               </div>
             ))}
-          </pre>
+          </div>
+        </div>
 
+        {/* Code Viewport: Single native scroller (<textarea>) + non-interfering virtual highlight layer */}
+        <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden bg-[#090b10]">
+          {/* Virtualized Syntax Highlight Layer */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none select-none absolute inset-0 overflow-hidden z-[1]"
+          >
+            <pre
+              ref={overlayInnerRef}
+              data-testid="code-editor-highlight"
+              style={{
+                fontFamily: 'var(--font-mono)',
+                fontSize: `${fontSize}px`,
+                lineHeight: `${lineHeight}px`,
+                tabSize: 2,
+                letterSpacing: '0px',
+                fontVariantLigatures: 'none',
+                fontFeatureSettings: '"liga" 0, "calt" 0',
+              }}
+              className="absolute left-0 top-0 m-0 p-0 whitespace-pre will-change-transform"
+            >
+              {visibleLines.map((row) => (
+                <div
+                  key={row.lineNumber}
+                  style={{
+                    height: `${lineHeight}px`,
+                    lineHeight: `${lineHeight}px`,
+                  }}
+                  className={`whitespace-pre ${
+                    row.lineNumber === cursor.line ? 'bg-white/[0.03]' : ''
+                  }`}
+                >
+                  {row.tokens.length === 0 ? (
+                    <span> </span>
+                  ) : (
+                    row.tokens.map((tok, j) => (
+                      <span key={j} className={tok.className}>
+                        {tok.text}
+                      </span>
+                    ))
+                  )}
+                </div>
+              ))}
+            </pre>
+          </div>
+
+          {/* True Single Scroll Container & Input Surface */}
           <textarea
             ref={textareaRef}
             data-testid={testId}
             aria-label={`Code editor for ${fileName}`}
             value={value}
-            onChange={(e) => onChange(e.target.value)}
+            onChange={(e) => {
+              onChange(e.target.value);
+              // Keep cursor/scroll synced smoothly after controlled update
+              requestAnimationFrame(() => {
+                handleScroll();
+                updateCursorFromSelection();
+              });
+            }}
+            onScroll={handleScroll}
+            onKeyUp={updateCursorFromSelection}
+            onClick={updateCursorFromSelection}
+            onSelect={updateCursorFromSelection}
+            onFocus={() => {
+              // Ensure active cursor line stays cleanly visible when mobile soft keyboard opens
+              requestAnimationFrame(() => {
+                handleScroll();
+                updateCursorFromSelection();
+              });
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Tab') {
                 e.preventDefault();
@@ -205,10 +325,22 @@ export function CodeEditor({ value, onChange, kind, fileName, testId }: CodeEdit
             autoComplete="off"
             autoCorrect="off"
             wrap="off"
-            className="col-start-1 row-start-1 w-full h-full m-0 p-3 bg-transparent text-transparent caret-white whitespace-pre overflow-hidden resize-none focus:outline-none selection:bg-blue-500/35"
+            style={{
+              fontFamily: 'var(--font-mono)',
+              fontSize: `${fontSize}px`,
+              lineHeight: `${lineHeight}px`,
+              padding: `${PADDING_TOP}px ${PADDING_X}px ${PADDING_BOTTOM}px ${PADDING_X}px`,
+              tabSize: 2,
+              letterSpacing: '0px',
+              fontVariantLigatures: 'none',
+              fontFeatureSettings: '"liga" 0, "calt" 0',
+              overscrollBehavior: 'contain',
+              WebkitOverflowScrolling: 'touch',
+            }}
+            className="relative z-[2] block w-full h-full m-0 border-0 bg-transparent text-transparent caret-white whitespace-pre overflow-auto resize-none focus:outline-none selection:bg-blue-500/35"
           />
         </div>
       </div>
     </div>
   );
-}
+});

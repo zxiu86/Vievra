@@ -273,3 +273,171 @@ test('ExtensionManager isolates runtime errors, separates scene objects from lif
   assert.match(manager.getExtension('ext.crash')?.errorMessage ?? '', /boom in frame/);
   assert.equal(manager.getExtension('ext.box')?.status, 'active');
 });
+
+import {
+  AdaptiveResolutionController,
+  PerformanceMonitor,
+} from './runtime/PerformanceMonitor';
+import { SpatialOptimizer } from './runtime/SpatialOptimizer';
+import {
+  computeVirtualWindow,
+  getCursorLineCol,
+  getLineSlice,
+  indexDocumentLines,
+  tokenizeCodeLine,
+} from '../ui/codeEditorEngine';
+
+test('AdaptiveResolutionController resists single spikes and adapts on sustained pressure', () => {
+  const ctrl = new AdaptiveResolutionController(2.0, {
+    minPixelRatio: 0.75,
+    maxPixelRatio: 2.0,
+    downgradeThresholdMs: 24,
+    upgradeThresholdMs: 13.5,
+    downgradeFramesRequired: 4,
+    upgradeFramesRequired: 5,
+    cooldownFrames: 2,
+  });
+
+  assert.equal(ctrl.getPixelRatio(), 2.0);
+  // Single spike or tab-pause > 250ms must not downgrade
+  assert.equal(ctrl.recordFrame(300), null);
+  assert.equal(ctrl.recordFrame(30), null);
+  assert.equal(ctrl.recordFrame(16), null);
+  assert.equal(ctrl.getPixelRatio(), 2.0);
+
+  // Sustained slow frames trigger step-down
+  let changed: number | null = null;
+  for (let i = 0; i < 6; i++) {
+    const res = ctrl.recordFrame(28);
+    if (res !== null) changed = res;
+  }
+  assert.ok(changed !== null && changed < 2.0);
+
+  // Sustained fast frames recover after cooldown
+  let recovered: number | null = null;
+  for (let i = 0; i < 10; i++) {
+    const res = ctrl.recordFrame(10);
+    if (res !== null) recovered = res;
+  }
+  assert.equal(recovered, 2.0);
+});
+
+test('PerformanceMonitor classifies bottlenecks accurately without fabricated GPU metrics', () => {
+  const mon = new PerformanceMonitor(false, false, 1.5);
+  assert.equal(mon.getDiagnostics().bottleneck, 'idle');
+
+  for (let i = 0; i < 10; i++) {
+    mon.recordFrame({
+      nowMs: 1000 + i * 16,
+      cpuWorkMs: 2.1,
+      renderSubmitMs: 1.8,
+      drawCalls: 42,
+      triangles: 12000,
+      lines: 0,
+      points: 0,
+      geometries: 5,
+      textures: 2,
+      programs: 3,
+      instancedProxies: 2,
+      batchedProxies: 1,
+      batchedSourceMeshes: 50,
+      culledGroups: 0,
+      shadowMapSkipped: true,
+      continuous: true,
+    });
+  }
+
+  const diag = mon.getDiagnostics();
+  assert.equal(diag.bottleneck, 'balanced');
+  assert.equal(diag.drawCalls, 42);
+  assert.equal(diag.shadowMapSkipped, true);
+  assert.ok(diag.fps >= 55 && diag.fps <= 65);
+});
+
+test('SpatialOptimizer batches static meshes non-destructively and excludes dynamic mutations', () => {
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 1000);
+  camera.position.set(0, 10, 30);
+  camera.lookAt(0, 0, 0);
+  camera.updateMatrixWorld();
+
+  const opt = new SpatialOptimizer(scene);
+
+  // 10 identical static meshes -> InstancedMesh proxy
+  const sharedGeo = new THREE.BoxGeometry(1, 1, 1);
+  const sharedMat = new THREE.MeshStandardMaterial({ color: 0x3b82f6 });
+  const identicalMeshes: THREE.Mesh[] = [];
+  for (let i = 0; i < 10; i++) {
+    const m = new THREE.Mesh(sharedGeo, sharedMat);
+    m.position.set(i * 2, 0, 0);
+    scene.add(m);
+    identicalMeshes.push(m);
+  }
+
+  // 8 distinct geometries sharing a material -> BatchedMesh proxy
+  const batchMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8 });
+  const distinctMeshes: THREE.Mesh[] = [];
+  for (let i = 0; i < 8; i++) {
+    const g = new THREE.BoxGeometry(1 + i * 0.1, 2, 1);
+    const m = new THREE.Mesh(g, batchMat);
+    m.position.set(i * 2, 0, 4);
+    scene.add(m);
+    distinctMeshes.push(m);
+  }
+
+  opt.rebuild();
+  const stats = opt.getStats();
+  assert.equal(stats.instancedProxies, 1);
+  assert.equal(stats.batchedProxies, 1);
+  assert.equal(stats.batchedSourceMeshes, 18);
+
+  // During preRender, source meshes are temporarily hidden while proxy renders; postRender restores them
+  opt.preRender(camera, true, true);
+  assert.equal(identicalMeshes[0].visible, false);
+  opt.postRender();
+  assert.equal(identicalMeshes[0].visible, true);
+  assert.equal(distinctMeshes[0].visible, true);
+
+  // If a source mesh moves dynamically, preRender detects mutation and leaves it visible (unbatched)
+  identicalMeshes[0].position.x += 5;
+  identicalMeshes[0].updateMatrixWorld();
+  opt.preRender(camera, true, true);
+  assert.equal(identicalMeshes[0].visible, true);
+  opt.postRender();
+
+  opt.dispose();
+});
+
+test('codeEditorEngine indexes 5,000 lines cleanly, slices virtual windows, and avoids font-metric shifts', () => {
+  const lines = Array.from(
+    { length: 5000 },
+    (_, i) => `export const item_${i} = new THREE.Mesh(geo, mat); // line ${i + 1}`,
+  );
+  const text = lines.join('\n');
+
+  const idx = indexDocumentLines(text);
+  assert.equal(idx.lineCount, 5000);
+  assert.equal(getLineSlice(text, idx, 0), lines[0]);
+  assert.equal(getLineSlice(text, idx, 4999), lines[4999]);
+
+  const win = computeVirtualWindow(idx.lineCount, 2000, 400, 20, 10);
+  assert.equal(win.startLine, 90);
+  assert.equal(win.endLine, 131);
+  assert.equal(win.offsetY, 1800);
+
+  const cursor = getCursorLineCol(idx, idx.starts[4999] + 6);
+  assert.deepEqual(cursor, { line: 5000, col: 7 });
+
+  const tokens = tokenizeCodeLine(lines[0], 'js');
+  assert.ok(tokens.length > 3);
+  for (const tok of tokens) {
+    assert.equal(tok.className.includes('font-'), false);
+    assert.equal(tok.className.includes('italic'), false);
+  }
+
+  // Huge single line must short-circuit safely without regex freezing
+  const hugeLine = 'a'.repeat(5000);
+  const hugeTokens = tokenizeCodeLine(hugeLine, 'js');
+  assert.equal(hugeTokens.length, 1);
+});
+

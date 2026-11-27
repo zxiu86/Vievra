@@ -61,13 +61,9 @@ export class ExtensionStorage {
 
   async save(pkg: StoredExtension): Promise<void> {
     const clean: StoredExtension = {
-      ...structuredClone(pkg),
+      ...pkg,
       updatedAt: Date.now(),
     };
-
-    const existing = readLsMirror().filter((x) => x.manifest.id !== clean.manifest.id);
-    existing.push(clean);
-    writeLsMirror(existing);
 
     try {
       const db = await openExtDb();
@@ -79,7 +75,19 @@ export class ExtensionStorage {
       });
       db.close();
     } catch {
-      // localStorage mirror already holds copy
+      // Fallback to localStorage mirror below
+    }
+
+    try {
+      const lsCompact: StoredExtension = {
+        ...clean,
+        versions: clean.versions.slice(0, 1),
+      };
+      const existing = readLsMirror().filter((x) => x.manifest.id !== clean.manifest.id);
+      existing.push(lsCompact);
+      writeLsMirror(existing);
+    } catch {
+      // Ignore quota issues
     }
   }
 

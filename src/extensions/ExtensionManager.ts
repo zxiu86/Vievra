@@ -127,6 +127,7 @@ export class ExtensionManager {
       this.viewport.setActiveTaggingExtension(null);
       entry.status = 'active';
       entry.errorMessage = undefined;
+      (this.viewport as { notifySceneUpdated?: () => void }).notifySceneUpdated?.();
       this.viewport.requestRender();
       this.emitChanged();
       return { ok: true };
@@ -251,9 +252,9 @@ export class ExtensionManager {
 
   getExtensions(): ExtensionRecord[] {
     return Array.from(this.entries.values()).map((e) => ({
-      manifest: structuredClone(e.manifest),
-      files: structuredClone(e.files),
-      versions: structuredClone(e.versions),
+      manifest: { ...e.manifest },
+      files: { ...e.files },
+      versions: e.versions.slice(),
       status: e.status,
       errorMessage: e.errorMessage,
       updatedAt: e.updatedAt,
@@ -264,9 +265,9 @@ export class ExtensionManager {
     const e = this.entries.get(id);
     if (!e) return null;
     return {
-      manifest: structuredClone(e.manifest),
-      files: structuredClone(e.files),
-      versions: structuredClone(e.versions),
+      manifest: { ...e.manifest },
+      files: { ...e.files },
+      versions: e.versions.slice(),
       status: e.status,
       errorMessage: e.errorMessage,
       updatedAt: e.updatedAt,

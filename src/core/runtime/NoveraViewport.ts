@@ -1,6 +1,12 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { AppSettings, SerializedFog, SerializedSceneObject, Vec3 } from '../types';
+import {
+  AdaptiveResolutionController,
+  PerformanceMonitor,
+  type PerformanceDiagnostics,
+} from './PerformanceMonitor';
+import { SpatialOptimizer } from './SpatialOptimizer';
 
 function detectSoftwareGl(): boolean {
   try {
@@ -17,28 +23,58 @@ function detectSoftwareGl(): boolean {
   }
 }
 
+function detectMobileHardware(): boolean {
+  if (typeof navigator === 'undefined' || typeof window === 'undefined') return false;
+  if (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) return true;
+  return navigator.maxTouchPoints > 1 && Math.min(window.innerWidth, window.innerHeight) < 1024;
+}
+
 export function disposeObject3DResources(root: THREE.Object3D): void {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+  const disposableNodes: Array<{ dispose: () => void }> = [];
+
   root.traverse((obj) => {
     const anyObj = obj as THREE.Object3D & {
       geometry?: THREE.BufferGeometry;
       material?: THREE.Material | THREE.Material[];
+      isInstancedMesh?: boolean;
+      isBatchedMesh?: boolean;
+      dispose?: () => void;
     };
-    if (anyObj.geometry) {
-      anyObj.geometry.dispose();
+    if ((anyObj.isInstancedMesh || anyObj.isBatchedMesh) && typeof anyObj.dispose === 'function') {
+      disposableNodes.push(anyObj as { dispose: () => void });
+    }
+    if (anyObj.geometry && !anyObj.isBatchedMesh) {
+      geometries.add(anyObj.geometry);
     }
     if (anyObj.material) {
       const mats = Array.isArray(anyObj.material) ? anyObj.material : [anyObj.material];
       for (const m of mats) {
+        materials.add(m);
         const record = m as unknown as Record<string, unknown>;
         for (const val of Object.values(record)) {
           if (val && typeof val === 'object' && 'isTexture' in val && (val as THREE.Texture).isTexture) {
-            (val as THREE.Texture).dispose();
+            textures.add(val as THREE.Texture);
           }
         }
-        m.dispose();
       }
     }
   });
+
+  for (const node of disposableNodes) {
+    node.dispose();
+  }
+  for (const tex of textures) {
+    tex.dispose();
+  }
+  for (const mat of materials) {
+    mat.dispose();
+  }
+  for (const geo of geometries) {
+    geo.dispose();
+  }
 }
 
 interface UpdateListener {
@@ -55,12 +91,16 @@ const DEFAULT_VOID_BG = '#090b10';
  *
  * Guarantees:
  * - Starts 100% empty (zero lights, zero skybox, zero terrain, zero default objects).
- * - Never intercepts or alters extension Three.js logic.
+ * - Never intercepts or alters extension Three.js logic, materials, geometries, or lights.
  * - Provides viewing-only camera OrbitControls (touch & mouse), resize handling,
  *   continuous update loop when extensions subscribe via `onUpdate`, and on-demand rendering otherwise.
+ * - Core runtime performance systems: spatial partitioning, hierarchical group frustum culling,
+ *   non-destructive static InstancedMesh/BatchedMesh proxy batching, shadow map caching,
+ *   adaptive render resolution, shader precompilation, and performance diagnostics.
  */
 export class NoveraViewport {
   readonly isSoftwareGl: boolean;
+  readonly isMobile: boolean;
   readonly renderer: THREE.WebGLRenderer;
   readonly scene: THREE.Scene;
   readonly camera: THREE.PerspectiveCamera;
@@ -72,6 +112,8 @@ export class NoveraViewport {
   private settings: AppSettings = { showReferenceGrid: false };
 
   private updateListeners = new Map<string, UpdateListener>();
+  private cachedListeners: UpdateListener[] = [];
+  private listenersDirty = false;
   private lastFrameTimeMs = 0;
   private elapsedSeconds = 0;
 
@@ -80,27 +122,66 @@ export class NoveraViewport {
   private renderDirty = false;
   private disposed = false;
 
+  private spatialOptimizer: SpatialOptimizer;
+  private perfMonitor: PerformanceMonitor;
+  private resolutionController: AdaptiveResolutionController;
+
+  private shadowDirty = true;
+  private shadowUpdateCounter = 0;
+  private shaderPrepTimerId: number | null = null;
+  private shaderPrepPending = false;
+  private lastDomAttrSyncMs = 0;
+
+  private worldMutationVersion = 0;
+  private cachedExportVersion = -1;
+  private cachedExportedObjects: SerializedSceneObject[] = [];
+
   private activeTaggingExtensionId: string | null = null;
   private onSceneChildAdded: (event: { child: THREE.Object3D }) => void;
+  private onSceneChildRemoved: (event: { child: THREE.Object3D }) => void;
   private onWindowResize: () => void;
+  private restoreLoadingManager: (() => void) | null = null;
 
   constructor(container: HTMLElement, initialSettings: AppSettings = { showReferenceGrid: false }) {
     this.container = container;
     this.settings = { ...initialSettings };
     this.isSoftwareGl = detectSoftwareGl();
+    this.isMobile = detectMobileHardware();
+
+    const maxDpr = this.isSoftwareGl
+      ? 1
+      : Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 2.0);
+
+    this.resolutionController = new AdaptiveResolutionController(maxDpr, {
+      minPixelRatio: this.isSoftwareGl ? 1 : 0.75,
+      maxPixelRatio: maxDpr,
+      downgradeThresholdMs: this.isMobile ? 25 : 23,
+      upgradeThresholdMs: 13.5,
+      downgradeFramesRequired: 18,
+      upgradeFramesRequired: 80,
+      cooldownFrames: 45,
+    });
+
+    this.perfMonitor = new PerformanceMonitor(
+      this.isSoftwareGl,
+      this.isMobile,
+      this.resolutionController.getPixelRatio(),
+    );
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
       powerPreference: 'high-performance',
+      stencil: false,
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.0;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2),
-    );
+    this.renderer.setPixelRatio(this.resolutionController.getPixelRatio());
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Core optimization: only regenerate shadow maps when scene/lights actually mutate
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
 
     const rect = container.getBoundingClientRect();
     const width = Math.max(1, Math.floor(rect.width || window.innerWidth));
@@ -117,13 +198,29 @@ export class NoveraViewport {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(DEFAULT_VOID_BG);
 
+    this.spatialOptimizer = new SpatialOptimizer(this.scene);
+
     // Tag newly added direct children strictly for save/restore deduplication when an extension is activating
     this.onSceneChildAdded = (event) => {
-      if (this.activeTaggingExtensionId && !event.child.userData?.__noveraCoreHelper) {
+      if (event.child.userData?.__noveraCoreHelper) return;
+      if (this.activeTaggingExtensionId) {
         event.child.userData.__noveraExtensionId = this.activeTaggingExtensionId;
       }
+      this.worldMutationVersion++;
+      this.shadowDirty = true;
+      this.spatialOptimizer.scheduleRebuild(60);
+      this.scheduleShaderPrep();
+      this.requestRender();
+    };
+    this.onSceneChildRemoved = (event) => {
+      if (event.child.userData?.__noveraCoreHelper) return;
+      this.worldMutationVersion++;
+      this.shadowDirty = true;
+      this.spatialOptimizer.scheduleRebuild(60);
+      this.requestRender();
     };
     this.scene.addEventListener('childadded', this.onSceneChildAdded);
+    this.scene.addEventListener('childremoved', this.onSceneChildRemoved);
 
     this.camera = new THREE.PerspectiveCamera(50, width / height, 0.1, 20000);
     this.camera.position.set(14, 10, 18);
@@ -142,6 +239,7 @@ export class NoveraViewport {
       this.requestRender();
     });
 
+    this.hookAsyncAssetLoading();
     this.applySettings(this.settings);
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
@@ -152,8 +250,68 @@ export class NoveraViewport {
     this.requestRender();
   }
 
+  private hookAsyncAssetLoading(): void {
+    const mgr = THREE.DefaultLoadingManager;
+    const prevOnLoad = mgr.onLoad;
+    const prevOnProgress = mgr.onProgress;
+
+    mgr.onLoad = () => {
+      prevOnLoad?.();
+      if (this.disposed) return;
+      this.worldMutationVersion++;
+      this.shadowDirty = true;
+      this.spatialOptimizer.scheduleRebuild(40);
+      this.scheduleShaderPrep();
+      this.requestRender();
+    };
+
+    mgr.onProgress = (url, loaded, total) => {
+      prevOnProgress?.(url, loaded, total);
+      if (this.disposed) return;
+      if (loaded === total) {
+        this.requestRender();
+      }
+    };
+
+    this.restoreLoadingManager = () => {
+      mgr.onLoad = prevOnLoad;
+      mgr.onProgress = prevOnProgress;
+    };
+  }
+
+  private scheduleShaderPrep(): void {
+    if (this.disposed || this.isSoftwareGl || this.shaderPrepPending) return;
+    this.shaderPrepPending = true;
+    this.shaderPrepTimerId = window.setTimeout(() => {
+      this.shaderPrepTimerId = null;
+      this.shaderPrepPending = false;
+      if (this.disposed) return;
+      const anyRenderer = this.renderer as THREE.WebGLRenderer & {
+        compileAsync?: (scene: THREE.Object3D, camera: THREE.Camera) => Promise<THREE.Object3D>;
+      };
+      if (typeof anyRenderer.compileAsync === 'function') {
+        void anyRenderer.compileAsync(this.scene, this.camera).catch(() => {
+          // Ignore compileAsync cancellation when objects are removed mid-compile
+        });
+      }
+    }, 32);
+  }
+
   setActiveTaggingExtension(extId: string | null): void {
     this.activeTaggingExtensionId = extId;
+  }
+
+  notifySceneUpdated(): void {
+    if (this.disposed) return;
+    this.worldMutationVersion++;
+    this.shadowDirty = true;
+    this.spatialOptimizer.scheduleRebuild(30);
+    this.scheduleShaderPrep();
+    this.requestRender();
+  }
+
+  getDiagnostics(): PerformanceDiagnostics {
+    return this.perfMonitor.getDiagnostics();
   }
 
   applySettings(next: Partial<AppSettings>): void {
@@ -186,20 +344,28 @@ export class NoveraViewport {
     const id = `${extensionId}_${Math.random().toString(36).slice(2, 8)}`;
     const wasEmpty = this.updateListeners.size === 0;
     this.updateListeners.set(id, { id, extensionId, fn, onError });
+    this.listenersDirty = true;
     if (wasEmpty) {
       this.lastFrameTimeMs = performance.now();
       this.requestRender();
     }
     return () => {
-      this.updateListeners.delete(id);
+      if (this.updateListeners.delete(id)) {
+        this.listenersDirty = true;
+      }
     };
   }
 
   removeUpdatesForExtension(extensionId: string): void {
-    for (const [id, entry] of Array.from(this.updateListeners.entries())) {
+    let removed = false;
+    for (const [id, entry] of this.updateListeners.entries()) {
       if (entry.extensionId === extensionId) {
         this.updateListeners.delete(id);
+        removed = true;
       }
+    }
+    if (removed) {
+      this.listenersDirty = true;
     }
   }
 
@@ -244,6 +410,7 @@ export class NoveraViewport {
   }
 
   clearWorld(): void {
+    this.spatialOptimizer.dispose();
     const toRemove = this.scene.children.filter((c) => !c.userData?.__noveraCoreHelper);
     for (const obj of toRemove) {
       this.scene.remove(obj);
@@ -254,29 +421,64 @@ export class NoveraViewport {
       this.scene.environment.dispose?.();
       this.scene.environment = null;
     }
+    if (this.scene.background && (this.scene.background as THREE.Texture).isTexture) {
+      (this.scene.background as THREE.Texture).dispose();
+    }
     this.scene.background = new THREE.Color(DEFAULT_VOID_BG);
+    this.spatialOptimizer = new SpatialOptimizer(this.scene);
+    this.worldMutationVersion++;
+    this.cachedExportVersion = -1;
+    this.cachedExportedObjects = [];
+    this.shadowDirty = true;
+    this.resolutionController.reset();
+    if (!this.isSoftwareGl) {
+      this.renderer.setPixelRatio(this.resolutionController.getPixelRatio());
+    }
     this.requestRender();
   }
 
-  exportWorldState(): {
+  exportWorldState(options: { skipActiveExtensionObjects?: boolean; activeExtensionIds?: Set<string> } = {}): {
     sceneBackground: string | null;
     sceneFog: SerializedFog | null;
     sceneObjects: SerializedSceneObject[];
   } {
-    const sceneObjects: SerializedSceneObject[] = [];
-    for (const child of this.scene.children) {
-      if (child.userData?.__noveraCoreHelper) continue;
-      try {
-        sceneObjects.push({
-          uuid: child.uuid,
-          ownerExtensionId:
-            typeof child.userData?.__noveraExtensionId === 'string'
-              ? child.userData.__noveraExtensionId
-              : undefined,
-          json: child.toJSON() as unknown as Record<string, unknown>,
-        });
-      } catch {
-        // Skip objects with custom non-serializable shader/external references
+    let sceneObjects: SerializedSceneObject[];
+
+    if (
+      !options.skipActiveExtensionObjects &&
+      this.cachedExportVersion === this.worldMutationVersion
+    ) {
+      sceneObjects = this.cachedExportedObjects;
+    } else {
+      sceneObjects = [];
+      for (const child of this.scene.children) {
+        if (child.userData?.__noveraCoreHelper) continue;
+        const ownerId =
+          typeof child.userData?.__noveraExtensionId === 'string'
+            ? child.userData.__noveraExtensionId
+            : undefined;
+        // During background autosave, active extensions reconstruct their scene graph live on load,
+        // so skip multi-megabyte synchronous child.toJSON() serialization unless saving manually/exporting.
+        if (
+          options.skipActiveExtensionObjects &&
+          ownerId &&
+          options.activeExtensionIds?.has(ownerId)
+        ) {
+          continue;
+        }
+        try {
+          sceneObjects.push({
+            uuid: child.uuid,
+            ownerExtensionId: ownerId,
+            json: child.toJSON() as unknown as Record<string, unknown>,
+          });
+        } catch {
+          // Skip objects with custom non-serializable shader/external references
+        }
+      }
+      if (!options.skipActiveExtensionObjects) {
+        this.cachedExportVersion = this.worldMutationVersion;
+        this.cachedExportedObjects = sceneObjects;
       }
     }
 
@@ -349,6 +551,9 @@ export class NoveraViewport {
       }
     }
 
+    this.worldMutationVersion++;
+    this.shadowDirty = true;
+    this.spatialOptimizer.scheduleRebuild(30);
     this.requestRender();
   }
 
@@ -366,18 +571,26 @@ export class NoveraViewport {
     if (this.disposed) return;
     this.renderDirty = false;
 
-    const nowMs = performance.now();
-    const rawDt = this.lastFrameTimeMs > 0 ? (nowMs - this.lastFrameTimeMs) / 1000 : 0.016;
-    this.lastFrameTimeMs = nowMs;
+    const frameStartMs = performance.now();
+    const rawDt = this.lastFrameTimeMs > 0 ? (frameStartMs - this.lastFrameTimeMs) / 1000 : 0.016;
+    this.lastFrameTimeMs = frameStartMs;
     const dt = Math.min(0.1, Math.max(0, rawDt));
     this.elapsedSeconds += dt;
 
-    if (this.updateListeners.size > 0) {
-      for (const listener of Array.from(this.updateListeners.values())) {
+    if (this.listenersDirty) {
+      this.cachedListeners = Array.from(this.updateListeners.values());
+      this.listenersDirty = false;
+    }
+
+    const hasUpdates = this.cachedListeners.length > 0;
+    if (hasUpdates) {
+      for (let i = 0; i < this.cachedListeners.length; i++) {
+        const listener = this.cachedListeners[i];
         try {
           listener.fn(dt, this.elapsedSeconds);
         } catch (err) {
           this.updateListeners.delete(listener.id);
+          this.listenersDirty = true;
           listener.onError(err);
         }
       }
@@ -391,7 +604,82 @@ export class NoveraViewport {
       this.renderDirty = true;
     }
 
-    this.renderer.render(this.scene, this.camera);
+    // Shadow map caching:
+    // - On static scenes (no active onUpdate loops), skip shadow map re-render during camera orbit/pan/zoom.
+    // - On active animated scenes, update shadow maps (paced on mobile under heavy GPU load).
+    let updateShadowsThisFrame = false;
+    if (this.renderer.shadowMap.enabled) {
+      if (this.shadowDirty) {
+        updateShadowsThisFrame = true;
+        this.shadowDirty = false;
+      } else if (hasUpdates) {
+        this.shadowUpdateCounter++;
+        const bottleneck = this.perfMonitor.getDiagnostics().bottleneck;
+        const shadowCadence = this.isSoftwareGl
+          ? 3
+          : this.isMobile || bottleneck === 'gpu-bound'
+            ? 2
+            : 1;
+        if (this.shadowUpdateCounter % shadowCadence === 0) {
+          updateShadowsThisFrame = true;
+        }
+      }
+      this.renderer.shadowMap.needsUpdate = updateShadowsThisFrame;
+    }
+
+    // Skip camera-frustum group culling on frames where shadow maps regenerate so offscreen shadow casters stay intact
+    this.spatialOptimizer.preRender(this.camera, true, !updateShadowsThisFrame);
+    const renderStartMs = performance.now();
+
+    try {
+      this.renderer.render(this.scene, this.camera);
+    } finally {
+      this.spatialOptimizer.postRender();
+    }
+
+    const renderEndMs = performance.now();
+
+    const spatialStats = this.spatialOptimizer.getStats();
+    const info = this.renderer.info;
+    const intervalMs = this.perfMonitor.recordFrame({
+      nowMs: frameStartMs,
+      cpuWorkMs: renderStartMs - frameStartMs,
+      renderSubmitMs: renderEndMs - renderStartMs,
+      drawCalls: info.render.calls,
+      triangles: info.render.triangles,
+      lines: info.render.lines,
+      points: info.render.points,
+      geometries: info.memory.geometries,
+      textures: info.memory.textures,
+      programs: info.programs?.length ?? 0,
+      instancedProxies: spatialStats.instancedProxies,
+      batchedProxies: spatialStats.batchedProxies,
+      batchedSourceMeshes: spatialStats.batchedSourceMeshes,
+      culledGroups: spatialStats.culledGroups,
+      shadowMapSkipped: this.renderer.shadowMap.enabled && !updateShadowsThisFrame,
+      continuous: hasUpdates || Boolean(controlsMoved && this.controls.enableDamping),
+    });
+
+    if (intervalMs !== null && !this.isSoftwareGl) {
+      const nextDpr = this.resolutionController.recordFrame(intervalMs);
+      if (nextDpr !== null) {
+        this.renderer.setPixelRatio(nextDpr);
+        this.perfMonitor.setPixelRatio(nextDpr);
+      }
+    }
+
+    if (renderEndMs - this.lastDomAttrSyncMs >= 500) {
+      this.lastDomAttrSyncMs = renderEndMs;
+      const diag = this.perfMonitor.getDiagnostics();
+      const canvas = this.renderer.domElement;
+      canvas.setAttribute('data-draw-calls', String(diag.drawCalls));
+      canvas.setAttribute('data-triangles', String(diag.triangles));
+      canvas.setAttribute('data-fps', String(diag.fps));
+      canvas.setAttribute('data-dpr', String(diag.pixelRatio));
+      canvas.setAttribute('data-bottleneck', diag.bottleneck);
+      canvas.setAttribute('data-instanced-proxies', String(diag.instancedProxies));
+      canvas.setAttribute('data-batched-proxies', String(diag.batchedProxies));
+    }
 
     const finish = () => {
       this.renderBusy = false;
@@ -446,11 +734,20 @@ export class NoveraViewport {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
+    if (this.shaderPrepTimerId !== null) {
+      window.clearTimeout(this.shaderPrepTimerId);
+      this.shaderPrepTimerId = null;
+    }
+    this.restoreLoadingManager?.();
+    this.restoreLoadingManager = null;
     this.updateListeners.clear();
+    this.cachedListeners = [];
     this.resizeObserver.disconnect();
     window.removeEventListener('resize', this.onWindowResize);
     this.scene.removeEventListener('childadded', this.onSceneChildAdded);
+    this.scene.removeEventListener('childremoved', this.onSceneChildRemoved);
     this.clearWorld();
+    this.spatialOptimizer.dispose();
     if (this.gridHelper) {
       this.scene.remove(this.gridHelper);
       this.gridHelper.geometry.dispose();

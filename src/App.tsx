@@ -53,8 +53,12 @@ export default function App() {
     const em = extManagerRef.current;
     const base = currentProjectRef.current;
 
+    const activeIds = em ? em.getActiveExtensionIds() : new Set<string>();
     const worldState = vp
-      ? vp.exportWorldState()
+      ? vp.exportWorldState({
+          skipActiveExtensionObjects: !includeExtensions,
+          activeExtensionIds: activeIds,
+        })
       : { sceneBackground: null, sceneFog: null, sceneObjects: [] };
     const camera = vp ? vp.getCameraPose() : base.camera;
     const exts = em ? em.getExtensions() : [];
@@ -107,7 +111,7 @@ export default function App() {
     autosaveTimerRef.current = window.setTimeout(() => {
       autosaveTimerRef.current = null;
       void persistCurrentProject('autosave');
-    }, 650);
+    }, 900);
   }, [persistCurrentProject]);
 
   useEffect(() => {
@@ -123,14 +127,25 @@ export default function App() {
     viewportRef.current = viewport;
     extManagerRef.current = extManager;
 
+    let countRafId = 0;
     const syncObjectCount = () => {
-      if (disposed) return;
-      setObjectCount(viewport.getUserObjectCount());
-      scheduleAutosave();
+      if (disposed || countRafId !== 0) return;
+      countRafId = requestAnimationFrame(() => {
+        countRafId = 0;
+        if (disposed) return;
+        setObjectCount(viewport.getUserObjectCount());
+        scheduleAutosave();
+      });
     };
 
-    const onChildAdded = () => syncObjectCount();
-    const onChildRemoved = () => syncObjectCount();
+    const onChildAdded = (ev: { child?: { userData?: Record<string, unknown> } }) => {
+      if (ev.child?.userData?.__noveraCoreHelper) return;
+      syncObjectCount();
+    };
+    const onChildRemoved = (ev: { child?: { userData?: Record<string, unknown> } }) => {
+      if (ev.child?.userData?.__noveraCoreHelper) return;
+      syncObjectCount();
+    };
     viewport.scene.addEventListener('childadded', onChildAdded);
     viewport.scene.addEventListener('childremoved', onChildRemoved);
 
@@ -221,6 +236,10 @@ export default function App() {
     return () => {
       disposed = true;
       hydratingRef.current = true;
+      if (countRafId !== 0) {
+        cancelAnimationFrame(countRafId);
+        countRafId = 0;
+      }
       if (autosaveTimerRef.current !== null) {
         window.clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
