@@ -1,34 +1,30 @@
-import { Blocks, FolderOpen, Grid3x3, RotateCcw } from 'lucide-react';
-import type { StudioEngineSettings } from '../core/engine/StudioEngine';
+import { Blocks, FolderOpen, RotateCcw, Settings } from 'lucide-react';
 
 interface TopBarProps {
   projectName: string;
   saveStatus: 'saved' | 'dirty' | 'saving';
-  settings: StudioEngineSettings;
-  onToggleGrid: () => void;
+  onOpenProjects: () => void;
   onResetCamera: () => void;
+  onOpenSettings: () => void;
   extensionsOpen: boolean;
   onToggleExtensions: () => void;
   activeExtensionCount: number;
-  onOpenProjectModal: () => void;
 }
 
 export function TopBar(props: TopBarProps) {
   const {
     projectName,
     saveStatus,
-    settings,
-    onToggleGrid,
+    onOpenProjects,
     onResetCamera,
+    onOpenSettings,
     extensionsOpen,
     onToggleExtensions,
     activeExtensionCount,
-    onOpenProjectModal,
   } = props;
 
   return (
-    <header className="h-12 shrink-0 bg-[#12151b] border-b border-white/[0.08] px-2 sm:px-3 flex items-center justify-between gap-1.5 sm:gap-2 select-none">
-      {/* Brand + Project Modal Trigger */}
+    <header className="h-12 shrink-0 bg-[#10131a] border-b border-white/[0.08] px-2 sm:px-3 flex items-center justify-between gap-1.5 sm:gap-2 select-none">
       <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
         <span className="text-xs sm:text-sm font-bold tracking-[0.1em] sm:tracking-[0.14em] text-white whitespace-nowrap shrink-0">
           NOVERA
@@ -36,10 +32,10 @@ export function TopBar(props: TopBarProps) {
         <span className="h-4 w-px bg-white/10 shrink-0" aria-hidden="true" />
         <button
           type="button"
-          onClick={onOpenProjectModal}
-          aria-label="Open projects and persistence"
+          onClick={onOpenProjects}
+          aria-label="Open project manager"
           className="min-h-[40px] sm:min-h-[34px] px-1.5 sm:px-2 rounded-md text-xs font-medium text-neutral-200 hover:text-white hover:bg-white/[0.06] flex items-center gap-1.5 min-w-0 max-w-[140px] sm:max-w-[220px]"
-          title="Projects & Save"
+          title="Projects, Save, Import & Export"
         >
           <FolderOpen className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
           <span className="truncate">{projectName}</span>
@@ -53,39 +49,22 @@ export function TopBar(props: TopBarProps) {
             }`}
             title={
               saveStatus === 'dirty'
-                ? 'Saving pending'
+                ? 'Unsaved changes'
                 : saveStatus === 'saving'
                   ? 'Saving...'
-                  : 'Saved locally'
+                  : 'Saved'
             }
           />
         </button>
       </div>
 
-      {/* Viewport Utilities + Primary Extensions Toggle */}
       <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-        <button
-          type="button"
-          onClick={onToggleGrid}
-          aria-label="Toggle spatial grid"
-          aria-pressed={settings.gridVisible}
-          title="Toggle Reference Grid"
-          className={`min-h-[40px] min-w-[40px] sm:min-h-[34px] sm:min-w-[34px] sm:px-2.5 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 border ${
-            settings.gridVisible
-              ? 'bg-white/[0.08] text-white border-white/15'
-              : 'bg-[#171b23] text-neutral-400 border-white/[0.06] hover:text-white'
-          }`}
-        >
-          <Grid3x3 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-          <span className="hidden sm:inline">Grid</span>
-        </button>
-
         <button
           type="button"
           onClick={onResetCamera}
           aria-label="Reset camera view"
           title="Reset Camera View"
-          className="min-h-[40px] min-w-[40px] sm:min-h-[34px] sm:min-w-[34px] sm:px-2.5 rounded-md text-xs font-medium bg-[#171b23] text-neutral-300 hover:text-white hover:bg-white/[0.08] border border-white/[0.06] flex items-center justify-center gap-1.5"
+          className="min-h-[40px] min-w-[40px] sm:min-h-[34px] sm:min-w-[34px] sm:px-2.5 rounded-md text-xs font-medium bg-[#161a23] text-neutral-300 hover:text-white hover:bg-white/[0.08] border border-white/[0.06] flex items-center justify-center gap-1.5"
         >
           <RotateCcw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
           <span className="hidden md:inline">Reset View</span>
@@ -93,14 +72,24 @@ export function TopBar(props: TopBarProps) {
 
         <button
           type="button"
+          onClick={onOpenSettings}
+          aria-label="Open settings"
+          title="Settings"
+          className="min-h-[40px] min-w-[40px] sm:min-h-[34px] sm:min-w-[34px] rounded-md text-xs font-medium bg-[#161a23] text-neutral-300 hover:text-white hover:bg-white/[0.08] border border-white/[0.06] flex items-center justify-center"
+        >
+          <Settings className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+        </button>
+
+        <button
+          type="button"
           onClick={onToggleExtensions}
-          aria-label="Toggle Extensions sidebar"
+          aria-label="Toggle Extensions panel"
           aria-expanded={extensionsOpen}
           data-testid="toggle-extensions-btn"
           className={`min-h-[40px] sm:min-h-[34px] px-2.5 sm:px-3 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
             extensionsOpen
               ? 'bg-blue-600 text-white hover:bg-blue-500'
-              : 'bg-[#1b2230] text-neutral-100 hover:bg-[#242d40] border border-white/12'
+              : 'bg-[#1a202e] text-neutral-100 hover:bg-[#232b3d] border border-white/12'
           }`}
         >
           <Blocks className="w-4 h-4 sm:w-3.5 sm:h-3.5" />

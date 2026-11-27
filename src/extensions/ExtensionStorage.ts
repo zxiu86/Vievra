@@ -1,9 +1,9 @@
-import type { StoredExtensionPackage } from './ExtensionAPI';
+import type { StoredExtension } from './ExtensionTypes';
 
 const DB_NAME = 'novera-extensions-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_EXTENSIONS = 'extensions';
-const LS_FALLBACK_KEY = 'novera_saved_extensions_v1';
+const LS_FALLBACK_KEY = 'novera_extensions_v2';
 
 function openExtDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -23,49 +23,44 @@ function openExtDb(): Promise<IDBDatabase> {
   });
 }
 
-function readLsMirror(): StoredExtensionPackage[] {
+function readLsMirror(): StoredExtension[] {
   try {
     const raw = localStorage.getItem(LS_FALLBACK_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as StoredExtensionPackage[]) : [];
+    return Array.isArray(parsed) ? (parsed as StoredExtension[]) : [];
   } catch {
     return [];
   }
 }
 
-function writeLsMirror(items: StoredExtensionPackage[]): void {
+function writeLsMirror(items: StoredExtension[]): void {
   try {
     localStorage.setItem(LS_FALLBACK_KEY, JSON.stringify(items));
   } catch {
-    // Ignore storage quota issues
+    // Ignore quota issues
   }
 }
 
-/**
- * Separate IndexedDB persistence for extension files & source code.
- * Architecturally isolated from ProjectStorage so world content and extension
- * code files remain independent.
- */
 export class ExtensionStorage {
-  async listAll(): Promise<StoredExtensionPackage[]> {
+  async listAll(): Promise<StoredExtension[]> {
     try {
       const db = await openExtDb();
-      const rows = await new Promise<StoredExtensionPackage[]>((resolve, reject) => {
+      const rows = await new Promise<StoredExtension[]>((resolve, reject) => {
         const tx = db.transaction(STORE_EXTENSIONS, 'readonly');
         const req = tx.objectStore(STORE_EXTENSIONS).getAll();
-        req.onsuccess = () => resolve((req.result as StoredExtensionPackage[]) || []);
+        req.onsuccess = () => resolve((req.result as StoredExtension[]) || []);
         req.onerror = () => reject(req.error);
       });
       db.close();
-      return rows;
+      return rows.filter((r) => r && r.manifest && r.files);
     } catch {
-      return readLsMirror();
+      return readLsMirror().filter((r) => r && r.manifest && r.files);
     }
   }
 
-  async save(pkg: StoredExtensionPackage): Promise<void> {
-    const clean: StoredExtensionPackage = {
+  async save(pkg: StoredExtension): Promise<void> {
+    const clean: StoredExtension = {
       ...structuredClone(pkg),
       updatedAt: Date.now(),
     };
@@ -84,7 +79,7 @@ export class ExtensionStorage {
       });
       db.close();
     } catch {
-      // localStorage mirror already saved
+      // localStorage mirror already holds copy
     }
   }
 

@@ -1,18 +1,18 @@
 import type { ProjectDocument } from '../core/types';
 import { migrateAndNormalizeProject } from './ProjectSchema';
 
-const DB_NAME = 'novera-studio-db';
+const DB_NAME = 'novera-projects-db';
 const DB_VERSION = 1;
 const STORE_PROJECTS = 'projects';
 const STORE_BACKUPS = 'backups';
-const AUTOSAVE_LS_KEY = 'novera_autosave_active';
+const AUTOSAVE_LS_KEY = 'novera_autosave_v2';
 const MAX_BACKUPS = 8;
 
 export interface ProjectSummary {
   id: string;
   name: string;
   updatedAt: string;
-  entityCount: number;
+  objectCount: number;
 }
 
 export interface ProjectBackupRecord {
@@ -52,11 +52,10 @@ export class ProjectStorage {
       updatedAt: new Date().toISOString(),
     });
 
-    // Fast synchronous localStorage mirror for crash recovery
     try {
       localStorage.setItem(AUTOSAVE_LS_KEY, JSON.stringify(normalized));
     } catch {
-      // Ignore quota errors on localStorage fallback
+      // Ignore quota errors
     }
 
     try {
@@ -69,7 +68,7 @@ export class ProjectStorage {
       });
       db.close();
     } catch {
-      // IndexedDB unavailable in non-browser/private modes; localStorage mirror still holds active project
+      // localStorage fallback holds active copy
     }
   }
 
@@ -94,7 +93,6 @@ export class ProjectStorage {
         const tx = db.transaction(STORE_BACKUPS, 'readwrite');
         const store = tx.objectStore(STORE_BACKUPS);
         store.put(record);
-        // Prune oldest backups beyond MAX_BACKUPS
         const sorted = existing.sort((a, b) => b.savedAt.localeCompare(a.savedAt));
         for (let i = MAX_BACKUPS - 1; i < sorted.length; i++) {
           store.delete(sorted[i].backupId);
@@ -143,7 +141,7 @@ export class ProjectStorage {
           id: d.id,
           name: d.name,
           updatedAt: d.updatedAt,
-          entityCount: d.entities?.length ?? 0,
+          objectCount: d.sceneObjects?.length ?? 0,
         }))
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     } catch {
