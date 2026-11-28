@@ -33,12 +33,16 @@ export const CodeEditor = memo(function CodeEditor({
   const overlayInnerRef = useRef<HTMLPreElement | null>(null);
   const gutterInnerRef = useRef<HTMLDivElement | null>(null);
 
+  const isComposingRef = useRef(false);
+  const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
+
   const [isMobileSize, setIsMobileSize] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false,
   );
   const [viewportHeight, setViewportHeight] = useState<number>(420);
   const [scrollTop, setScrollTop] = useState<number>(0);
   const [cursor, setCursor] = useState<{ line: number; col: number }>({ line: 1, col: 1 });
+  const [displayValue, setDisplayValue] = useState<string>(value);
 
   const scrollPosRef = useRef<{ top: number; left: number }>({ top: 0, left: 0 });
   const offsetYRef = useRef<number>(0);
@@ -60,7 +64,7 @@ export const CodeEditor = memo(function CodeEditor({
     if (!el || typeof ResizeObserver === 'undefined') return;
     const updateSize = () => {
       const h = el.clientHeight;
-      if (h > 0) setViewportHeight(h);
+      if (h > 0) setViewportHeight((prev) => (prev === h ? prev : h));
     };
     updateSize();
     const ro = new ResizeObserver(updateSize);
@@ -68,19 +72,55 @@ export const CodeEditor = memo(function CodeEditor({
     return () => ro.disconnect();
   }, []);
 
-  // Reset scroll when switching files
+  // Reset scroll & composition state only when switching files
   useEffect(() => {
+    isComposingRef.current = false;
+    pendingSelectionRef.current = null;
     const el = textareaRef.current;
     if (el) {
       el.scrollTop = 0;
       el.scrollLeft = 0;
+      if (el.value !== value) {
+        el.value = value;
+      }
     }
     scrollPosRef.current = { top: 0, left: 0 };
+    setDisplayValue(value);
     setScrollTop(0);
     setCursor({ line: 1, col: 1 });
   }, [fileName]);
 
-  const lineIndex = useMemo(() => indexDocumentLines(value), [value]);
+  // Synchronize external value changes into the DOM textarea without interrupting active IME composition
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!isComposingRef.current) {
+      if (el && el.value !== value) {
+        const prevStart = el.selectionStart;
+        const prevEnd = el.selectionEnd;
+        const prevTop = el.scrollTop;
+        const prevLeft = el.scrollLeft;
+        el.value = value;
+        if (pendingSelectionRef.current) {
+          const { start, end } = pendingSelectionRef.current;
+          pendingSelectionRef.current = null;
+          el.setSelectionRange(start, end);
+        } else if (document.activeElement === el && prevStart !== null && prevEnd !== null) {
+          const max = value.length;
+          el.setSelectionRange(Math.min(prevStart, max), Math.min(prevEnd, max));
+        }
+        el.scrollTop = prevTop;
+        el.scrollLeft = prevLeft;
+      } else if (el && pendingSelectionRef.current) {
+        const { start, end } = pendingSelectionRef.current;
+        pendingSelectionRef.current = null;
+        el.setSelectionRange(start, end);
+      }
+      setDisplayValue((prev) => (prev === value ? prev : value));
+    }
+  }, [value]);
+
+  const activeText = displayValue;
+  const lineIndex = useMemo(() => indexDocumentLines(activeText), [activeText]);
 
   const virtualWindow = useMemo(
     () =>
@@ -102,14 +142,14 @@ export const CodeEditor = memo(function CodeEditor({
       tokens: ReturnType<typeof tokenizeCodeLine>;
     }> = [];
     for (let i = virtualWindow.startLine; i < virtualWindow.endLine; i++) {
-      const rawLine = getLineSlice(value, lineIndex, i);
+      const rawLine = getLineSlice(activeText, lineIndex, i);
       rows.push({
         lineNumber: i + 1,
         tokens: tokenizeCodeLine(rawLine, kind),
       });
     }
     return rows;
-  }, [value, lineIndex, virtualWindow.startLine, virtualWindow.endLine, kind]);
+  }, [activeText, lineIndex, virtualWindow.startLine, virtualWindow.endLine, kind]);
 
   const syncOverlayTransform = useCallback((top: number, left: number, offsetY: number) => {
     if (overlayInnerRef.current) {
@@ -130,7 +170,7 @@ export const CodeEditor = memo(function CodeEditor({
     const left = el ? el.scrollLeft : scrollPosRef.current.left;
     scrollPosRef.current = { top, left };
     syncOverlayTransform(top, left, virtualWindow.offsetY);
-  }, [virtualWindow.offsetY, syncOverlayTransform, value, lineHeight]);
+  }, [virtualWindow.offsetY, syncOverlayTransform, activeText, lineHeight]);
 
   const handleScroll = useCallback(() => {
     const el = textareaRef.current;
@@ -153,30 +193,36 @@ export const CodeEditor = memo(function CodeEditor({
     }
   }, [lineHeight, virtualWindow.startLine, virtualWindow.endLine, lineIndex.lineCount, syncOverlayTransform]);
 
-  const updateCursorFromSelection = useCallback(() => {
+  const updateCursorFromSelection = useCallback((textSource = activeText) => {
     const el = textareaRef.current;
     if (!el) return;
     const pos = el.selectionStart ?? 0;
-    const nextCursor = getCursorLineCol(lineIndex, pos);
+    const idx = textSource === activeText ? lineIndex : indexDocumentLines(textSource);
+    const nextCursor = getCursorLineCol(idx, pos);
     setCursor((prev) =>
       prev.line === nextCursor.line && prev.col === nextCursor.col ? prev : nextCursor,
     );
-  }, [lineIndex]);
+  }, [activeText, lineIndex]);
 
   const insertTextAtCursor = useCallback(
     (snippet: string) => {
       const el = textareaRef.current;
       if (!el) return;
-      const start = el.selectionStart ?? value.length;
-      const end = el.selectionEnd ?? value.length;
-      const next = value.slice(0, start) + snippet + value.slice(end);
+      const current = el.value;
+      const start = el.selectionStart ?? current.length;
+      const end = el.selectionEnd ?? current.length;
+      const next = current.slice(0, start) + snippet + current.slice(end);
+      const nextCaret = start + snippet.length;
+      pendingSelectionRef.current = { start: nextCaret, end: nextCaret };
+      el.value = next;
+      el.focus();
+      el.setSelectionRange(nextCaret, nextCaret);
+      pendingSelectionRef.current = null;
+      setDisplayValue(next);
       onChange(next);
-      requestAnimationFrame(() => {
-        el.focus();
-        el.setSelectionRange(start + snippet.length, start + snippet.length);
-      });
+      updateCursorFromSelection(next);
     },
-    [value, onChange],
+    [onChange, updateCursorFromSelection],
   );
 
   const gutterDigits = Math.max(2, String(lineIndex.lineCount).length);
@@ -201,6 +247,7 @@ export const CodeEditor = memo(function CodeEditor({
         </div>
         <button
           type="button"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={() => insertTextAtCursor('  ')}
           className="min-h-[28px] px-2 rounded bg-[#181d28] hover:bg-[#232a3a] border border-white/10 text-[11px] font-mono-tabular text-neutral-200 flex items-center gap-1 shrink-0"
           title="Insert 2-space indent"
@@ -289,33 +336,47 @@ export const CodeEditor = memo(function CodeEditor({
             </pre>
           </div>
 
-          {/* True Single Scroll Container & Input Surface */}
+          {/* True Single Scroll Container & Native Textarea Input Surface */}
           <textarea
             ref={textareaRef}
             data-testid={testId}
             aria-label={`Code editor for ${fileName}`}
-            value={value}
+            defaultValue={value}
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionUpdate={(e) => {
+              const nextVal = e.currentTarget.value;
+              setDisplayValue(nextVal);
+              handleScroll();
+            }}
+            onCompositionEnd={(e) => {
+              isComposingRef.current = false;
+              const nextVal = e.currentTarget.value;
+              setDisplayValue(nextVal);
+              onChange(nextVal);
+              handleScroll();
+              updateCursorFromSelection(nextVal);
+            }}
             onChange={(e) => {
-              onChange(e.target.value);
-              // Keep cursor/scroll synced smoothly after controlled update
-              requestAnimationFrame(() => {
-                handleScroll();
-                updateCursorFromSelection();
-              });
+              const nextVal = e.currentTarget.value;
+              setDisplayValue(nextVal);
+              if (!isComposingRef.current) {
+                onChange(nextVal);
+              }
+              handleScroll();
+              updateCursorFromSelection(nextVal);
             }}
             onScroll={handleScroll}
-            onKeyUp={updateCursorFromSelection}
-            onClick={updateCursorFromSelection}
-            onSelect={updateCursorFromSelection}
+            onKeyUp={() => updateCursorFromSelection()}
+            onClick={() => updateCursorFromSelection()}
+            onSelect={() => updateCursorFromSelection()}
             onFocus={() => {
-              // Ensure active cursor line stays cleanly visible when mobile soft keyboard opens
-              requestAnimationFrame(() => {
-                handleScroll();
-                updateCursorFromSelection();
-              });
+              handleScroll();
+              updateCursorFromSelection();
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Tab') {
+              if (e.key === 'Tab' && !isComposingRef.current) {
                 e.preventDefault();
                 insertTextAtCursor('  ');
               }
@@ -324,6 +385,9 @@ export const CodeEditor = memo(function CodeEditor({
             autoCapitalize="off"
             autoComplete="off"
             autoCorrect="off"
+            data-gramm="false"
+            data-gramm_editor="false"
+            data-enable-grammarly="false"
             wrap="off"
             style={{
               fontFamily: 'var(--font-mono)',

@@ -206,7 +206,110 @@ function buildSyntaxValidationSource(source: string, info: ScannedModuleInfo): s
   return out;
 }
 
-export function validateJsSyntax(filePath: string, source: string, info?: ScannedModuleInfo): void {
+function extractSyntaxLocation(err: unknown, source: string): { line?: number; column?: number } {
+  if (err && typeof err === 'object') {
+    const anyErr = err as { lineNumber?: number; columnNumber?: number; stack?: string };
+    if (typeof anyErr.lineNumber === 'number' && Number.isFinite(anyErr.lineNumber)) {
+      return {
+        line: Math.max(1, anyErr.lineNumber),
+        column: typeof anyErr.columnNumber === 'number' ? Math.max(1, anyErr.columnNumber) : undefined,
+      };
+    }
+    if (typeof anyErr.stack === 'string') {
+      // V8 Function wrapper shifts body by 2 lines in `(<anonymous>:line:col)` when exposed
+      const m = /(?:<anonymous>|Function):(\d+):(\d+)/.exec(anyErr.stack);
+      if (m) {
+        const line = Math.max(1, Number(m[1]) - 2);
+        return { line, column: Number(m[2]) };
+      }
+    }
+  }
+
+  // Fallback for unclosed or mismatched delimiters/strings/comments on SyntaxError
+  const stack: Array<{ ch: string; line: number; col: number }> = [];
+  let line = 1;
+  let col = 0;
+  let quote: string | null = null;
+  let quoteStart: { line: number; col: number } | null = null;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let blockCommentStart: { line: number; col: number } | null = null;
+
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    const next = source[i + 1];
+    if (c === '\n') {
+      line++;
+      col = 0;
+      inLineComment = false;
+      continue;
+    }
+    col++;
+    if (inLineComment) continue;
+    if (inBlockComment) {
+      if (c === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+        col++;
+      }
+      continue;
+    }
+    if (quote) {
+      if (c === '\\') {
+        i++;
+        col++;
+        continue;
+      }
+      if (c === quote) {
+        quote = null;
+        quoteStart = null;
+      }
+      continue;
+    }
+    if (c === '/' && next === '/') {
+      inLineComment = true;
+      i++;
+      col++;
+      continue;
+    }
+    if (c === '/' && next === '*') {
+      inBlockComment = true;
+      blockCommentStart = { line, col };
+      i++;
+      col++;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      quote = c;
+      quoteStart = { line, col };
+      continue;
+    }
+    if (c === '{' || c === '(' || c === '[') {
+      stack.push({ ch: c, line, col });
+    } else if (c === '}' || c === ')' || c === ']') {
+      const expected = c === '}' ? '{' : c === ')' ? '(' : '[';
+      if (stack.length > 0 && stack[stack.length - 1].ch === expected) {
+        stack.pop();
+      } else {
+        return { line, column: col };
+      }
+    }
+  }
+  if (quoteStart) return quoteStart;
+  if (blockCommentStart) return blockCommentStart;
+  if (stack.length > 0) {
+    const top = stack[stack.length - 1];
+    return { line: top.line, column: top.col };
+  }
+  return {};
+}
+
+export function validateJsSyntax(
+  filePath: string,
+  source: string,
+  info?: ScannedModuleInfo,
+  importedBy?: string,
+): void {
   const scan = info ?? scanEsModule(source);
   const checkBody = buildSyntaxValidationSource(source, scan);
   try {
@@ -217,9 +320,13 @@ export function validateJsSyntax(filePath: string, source: string, info?: Scanne
     }
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
+    const loc = extractSyntaxLocation(err, source);
     throw new WorldModuleError({
       stage: 'parsing',
       filePath,
+      line: loc.line,
+      column: loc.column,
+      importedBy,
       message: rawMsg,
     });
   }
@@ -292,7 +399,7 @@ export function validateWorldWorkspaceGraph(
     const source = item.content ?? '';
     const scan = scanEsModule(source);
     scannedCache.set(filePath, scan);
-    validateJsSyntax(filePath, source, scan);
+    validateJsSyntax(filePath, source, scan, importedBy);
     reachableJsFiles.push(filePath);
 
     for (const imp of scan.staticImports) {
@@ -363,6 +470,16 @@ function buildAddonShimCode(
     lines +
     '\n'
   );
+}
+
+function sanitizeErrorMessageUrls(message: string, urlToFile: Map<string, string>): string {
+  let out = message;
+  for (const [url, filePath] of urlToFile.entries()) {
+    if (out.includes(url)) {
+      out = out.split(url).join(filePath);
+    }
+  }
+  return out;
 }
 
 function extractLocationFromError(
@@ -745,13 +862,14 @@ export function createWorldModuleSession(
               } catch (err) {
                 if (err instanceof WorldModuleError) throw err;
                 const loc = extractLocationFromError(err, urlToFile);
+                const rawMsg = err instanceof Error ? err.message : String(err);
                 throw new WorldModuleError({
                   stage: err instanceof SyntaxError ? 'parsing' : 'execution',
                   filePath: loc.filePath ?? target.path,
                   line: loc.line,
                   column: loc.column,
                   importedBy: fromFile,
-                  message: err instanceof Error ? err.message : String(err),
+                  message: sanitizeErrorMessageUrls(rawMsg, urlToFile),
                 });
               }
             })();
@@ -770,12 +888,13 @@ export function createWorldModuleSession(
         } catch (err) {
           if (err instanceof WorldModuleError) throw err;
           const loc = extractLocationFromError(err, urlToFile);
+          const rawMsg = err instanceof Error ? err.message : String(err);
           throw new WorldModuleError({
             stage: err instanceof SyntaxError ? 'parsing' : 'execution',
             filePath: loc.filePath ?? entryPath,
             line: loc.line,
             column: loc.column,
-            message: err instanceof Error ? err.message : String(err),
+            message: sanitizeErrorMessageUrls(rawMsg, urlToFile),
           });
         }
       })();
@@ -809,12 +928,13 @@ export function createWorldModuleSession(
       } catch (err) {
         if (err instanceof WorldModuleError) throw err;
         const loc = extractLocationFromError(err, urlToFile);
+        const rawMsg = err instanceof Error ? err.message : String(err);
         throw new WorldModuleError({
           stage: 'execution',
           filePath: loc.filePath ?? entryPath,
           line: loc.line,
           column: loc.column,
-          message: err instanceof Error ? err.message : String(err),
+          message: sanitizeErrorMessageUrls(rawMsg, urlToFile),
         });
       }
     },

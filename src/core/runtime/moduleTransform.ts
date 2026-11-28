@@ -135,7 +135,29 @@ const REGEX_PREV_KEYWORDS = new Set([
   'of',
 ]);
 
+function isJsWhitespace(ch: number): boolean {
+  return (
+    ch === 32 ||
+    ch === 9 ||
+    ch === 11 ||
+    ch === 12 ||
+    ch === 13 ||
+    ch === 0x00a0 ||
+    ch === 0xfeff ||
+    ch === 0x1680 ||
+    (ch >= 0x2000 && ch <= 0x200a) ||
+    ch === 0x202f ||
+    ch === 0x205f ||
+    ch === 0x3000
+  );
+}
+
+function isJsLineTerminator(ch: number): boolean {
+  return ch === 10 || ch === 0x2028 || ch === 0x2029;
+}
+
 function isIdentStart(ch: number): boolean {
+  if (isJsWhitespace(ch) || isJsLineTerminator(ch) || ch === 0x200b) return false;
   return (
     (ch >= 65 && ch <= 90) ||
     (ch >= 97 && ch <= 122) ||
@@ -146,7 +168,20 @@ function isIdentStart(ch: number): boolean {
 }
 
 function isIdentPart(ch: number): boolean {
+  if (ch === 0x200c || ch === 0x200d) return true;
   return isIdentStart(ch) || (ch >= 48 && ch <= 57);
+}
+
+function applyTemplateBraceDepth(t: Token, braceDepth: number): number {
+  if (t.type !== 'tpl_head' && t.type !== 'tpl_full') return braceDepth;
+  let next = braceDepth;
+  if (t.value.startsWith('}') && next > 0) {
+    next--;
+  }
+  if (t.type === 'tpl_head') {
+    next++;
+  }
+  return next;
 }
 
 function decodeJsStringLiteral(raw: string): string {
@@ -191,14 +226,23 @@ function tokenizeJs(source: string): Token[] {
   let line = 1;
   let lineStart = 0;
   const templateBraceDepths: number[] = [];
+  const parenKeywordStack: Array<string | null> = [];
+  let lastClosedParenKeyword: string | null = null;
   let braceDepth = 0;
 
   const canStartRegex = (): boolean => {
     const prev = tokens[tokens.length - 1];
     if (!prev) return true;
     if (prev.type === 'punc') {
+      if (prev.value === ')') {
+        return (
+          lastClosedParenKeyword === 'if' ||
+          lastClosedParenKeyword === 'while' ||
+          lastClosedParenKeyword === 'for' ||
+          lastClosedParenKeyword === 'with'
+        );
+      }
       return (
-        prev.value !== ')' &&
         prev.value !== ']' &&
         prev.value !== '}' &&
         prev.value !== '++' &&
@@ -214,12 +258,12 @@ function tokenizeJs(source: string): Token[] {
   while (i < len) {
     const ch = source.charCodeAt(i);
 
-    // Whitespace & newlines
-    if (ch === 32 || ch === 9 || ch === 11 || ch === 12 || ch === 13) {
+    // Whitespace & newlines (including NBSP/BOM/Unicode spaces from mobile copy-paste)
+    if (isJsWhitespace(ch)) {
       i++;
       continue;
     }
-    if (ch === 10) {
+    if (isJsLineTerminator(ch)) {
       line++;
       i++;
       lineStart = i;
@@ -279,6 +323,7 @@ function tokenizeJs(source: string): Token[] {
           line: tokLine,
           col: tokCol,
         });
+        lastClosedParenKeyword = null;
         continue;
       }
     }
@@ -430,13 +475,28 @@ function tokenizeJs(source: string): Token[] {
     const start = i;
     const tokLine = line;
     const tokCol = i - lineStart + 1;
+    if (ch === 40 /* ( */) {
+      const prevTok = tokens[tokens.length - 1];
+      const beforePrev = tokens[tokens.length - 2];
+      const isMethodName = beforePrev?.type === 'punc' && beforePrev.value === '.';
+      parenKeywordStack.push(!isMethodName && prevTok?.type === 'id' ? prevTok.value : null);
+      lastClosedParenKeyword = null;
+    } else if (ch === 41 /* ) */) {
+      lastClosedParenKeyword = parenKeywordStack.length > 0 ? (parenKeywordStack.pop() ?? null) : null;
+    } else {
+      lastClosedParenKeyword = null;
+    }
     if (ch === 123 /* { */) braceDepth++;
     else if (ch === 125 /* } */ && braceDepth > 0) braceDepth--;
 
     let pLen = 1;
-    const two = source.slice(i, i + 2);
-    if (two === '++' || two === '--' || two === '=>' || two === '...') {
-      pLen = two === '...' ? 3 : 2;
+    if (source.slice(i, i + 3) === '...') {
+      pLen = 3;
+    } else {
+      const two = source.slice(i, i + 2);
+      if (two === '++' || two === '--' || two === '=>') {
+        pLen = 2;
+      }
     }
     i += pLen;
     tokens.push({
@@ -573,7 +633,11 @@ function skipBalancedAfterOpen(
   let bracket = 1;
   while (idx < tokens.length) {
     const t = tokens[idx];
-    if (t.type === 'tpl_head') brace++;
+    if (t.type === 'tpl_head' || t.type === 'tpl_full') {
+      brace = applyTemplateBraceDepth(t, brace);
+      idx++;
+      continue;
+    }
     if (t.type === 'punc') {
       if (t.value === '(') paren++;
       else if (t.value === ')' && paren > 0) paren--;
@@ -604,8 +668,8 @@ function skipBalancedUntil(
   let bracket = 0;
   while (idx < tokens.length) {
     const t = tokens[idx];
-    if (t.type === 'tpl_head') {
-      brace++;
+    if (t.type === 'tpl_head' || t.type === 'tpl_full') {
+      brace = applyTemplateBraceDepth(t, brace);
       idx++;
       continue;
     }
@@ -659,8 +723,9 @@ function collectDeclarationListBindings(
         ) {
           break;
         }
-        if (t.type === 'tpl_head') brace++;
-        if (t.type === 'punc') {
+        if (t.type === 'tpl_head' || t.type === 'tpl_full') {
+          brace = applyTemplateBraceDepth(t, brace);
+        } else if (t.type === 'punc') {
           if (t.value === '(') paren++;
           else if (t.value === ')' && paren > 0) paren--;
           else if (t.value === '{') brace++;
@@ -697,7 +762,10 @@ export function scanEsModule(source: string): ScannedModuleInfo {
   let bracketDepth = 0;
 
   const updateDepths = (t: Token) => {
-    if (t.type === 'tpl_head') braceDepth++;
+    if (t.type === 'tpl_head' || t.type === 'tpl_full') {
+      braceDepth = applyTemplateBraceDepth(t, braceDepth);
+      return;
+    }
     if (t.type !== 'punc') return;
     if (t.value === '(') parenDepth++;
     else if (t.value === ')' && parenDepth > 0) parenDepth--;
@@ -713,7 +781,7 @@ export function scanEsModule(source: string): ScannedModuleInfo {
     const atTopLevel = parenDepth === 0 && braceDepth === 0 && bracketDepth === 0;
     const isPropertyName = prev?.type === 'punc' && prev.value === '.';
 
-    if (!isPropertyName && tok.type === 'id' && tok.value === 'await' && atTopLevel) {
+    if (!isPropertyName && tok.type === 'id' && tok.value === 'await' && braceDepth === 0) {
       usesTopLevelAwait = true;
     }
 
@@ -886,22 +954,30 @@ export function scanEsModule(source: string): ScannedModuleInfo {
         hasDefaultExport = true;
         const afterDefault = tokens[i + 2];
         let namedDeclId: string | null = null;
-        if (
-          afterDefault?.type === 'id' &&
-          (afterDefault.value === 'function' || afterDefault.value === 'class') &&
-          tokens[i + 3]?.type === 'id'
-        ) {
-          namedDeclId = tokens[i + 3].value;
-          declaredTopLevelIds.add(namedDeclId);
+        if (afterDefault?.type === 'id' && afterDefault.value === 'function') {
+          let nameIdx = i + 3;
+          if (tokens[nameIdx]?.type === 'punc' && tokens[nameIdx].value === '*') nameIdx++;
+          if (tokens[nameIdx]?.type === 'id') {
+            namedDeclId = tokens[nameIdx].value;
+            declaredTopLevelIds.add(namedDeclId);
+          }
+        } else if (afterDefault?.type === 'id' && afterDefault.value === 'class') {
+          if (tokens[i + 3]?.type === 'id') {
+            namedDeclId = tokens[i + 3].value;
+            declaredTopLevelIds.add(namedDeclId);
+          }
         } else if (
           afterDefault?.type === 'id' &&
           afterDefault.value === 'async' &&
           tokens[i + 3]?.type === 'id' &&
-          tokens[i + 3].value === 'function' &&
-          tokens[i + 4]?.type === 'id'
+          tokens[i + 3].value === 'function'
         ) {
-          namedDeclId = tokens[i + 4].value;
-          declaredTopLevelIds.add(namedDeclId);
+          let nameIdx = i + 4;
+          if (tokens[nameIdx]?.type === 'punc' && tokens[nameIdx].value === '*') nameIdx++;
+          if (tokens[nameIdx]?.type === 'id') {
+            namedDeclId = tokens[nameIdx].value;
+            declaredTopLevelIds.add(namedDeclId);
+          }
         }
 
         if (namedDeclId) {
@@ -920,7 +996,7 @@ export function scanEsModule(source: string): ScannedModuleInfo {
           exportStripSpans.push({
             start: tok.start,
             end: next.end,
-            replacement: 'void' + pad,
+            replacement: 'const __defaultExport =' + pad,
             cjsReplacement: 'const __defaultExport =' + pad,
           });
         }
@@ -941,9 +1017,13 @@ export function scanEsModule(source: string): ScannedModuleInfo {
           cjsReplacement: pad,
         });
         if (next.value === 'function' || next.value === 'class') {
-          if (tokens[i + 2]?.type === 'id') {
-            declaredTopLevelIds.add(tokens[i + 2].value);
-            exportedNames.add(tokens[i + 2].value);
+          let nameIdx = i + 2;
+          if (next.value === 'function' && tokens[nameIdx]?.type === 'punc' && tokens[nameIdx].value === '*') {
+            nameIdx++;
+          }
+          if (tokens[nameIdx]?.type === 'id') {
+            declaredTopLevelIds.add(tokens[nameIdx].value);
+            exportedNames.add(tokens[nameIdx].value);
           }
         } else {
           const declIds = new Set<string>();
@@ -971,9 +1051,11 @@ export function scanEsModule(source: string): ScannedModuleInfo {
           replacement: pad,
           cjsReplacement: pad,
         });
-        if (tokens[i + 3]?.type === 'id') {
-          declaredTopLevelIds.add(tokens[i + 3].value);
-          exportedNames.add(tokens[i + 3].value);
+        let nameIdx = i + 3;
+        if (tokens[nameIdx]?.type === 'punc' && tokens[nameIdx].value === '*') nameIdx++;
+        if (tokens[nameIdx]?.type === 'id') {
+          declaredTopLevelIds.add(tokens[nameIdx].value);
+          exportedNames.add(tokens[nameIdx].value);
         }
         updateDepths(tok);
         continue;
@@ -1098,8 +1180,12 @@ export function scanEsModule(source: string): ScannedModuleInfo {
       tok.value === 'class'
     ) {
       if (tok.value === 'function' || tok.value === 'class') {
-        if (tokens[i + 1]?.type === 'id') {
-          declaredTopLevelIds.add(tokens[i + 1].value);
+        let nameIdx = i + 1;
+        if (tok.value === 'function' && tokens[nameIdx]?.type === 'punc' && tokens[nameIdx].value === '*') {
+          nameIdx++;
+        }
+        if (tokens[nameIdx]?.type === 'id') {
+          declaredTopLevelIds.add(tokens[nameIdx].value);
         }
       } else {
         collectDeclarationListBindings(tokens, i + 1, declaredTopLevelIds);

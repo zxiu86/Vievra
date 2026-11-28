@@ -128,10 +128,12 @@ export function ExtensionsPanel(props: ExtensionsPanelProps) {
     }
   }, [open, editor]);
 
+  const isEditing = editor !== null;
+
   // Mobile virtual keyboard height adaptation via visualViewport so soft keyboards
-  // never cover the active editor line or bottom Save / Save & Run bar.
+  // never cover the active editor line, filename input, or Save / Save & Run bar.
   useEffect(() => {
-    if (!open || !editor || typeof window === 'undefined' || !window.visualViewport) {
+    if (!open || !isEditing || typeof window === 'undefined' || !window.visualViewport) {
       setVisualViewportHeight(null);
       return;
     }
@@ -141,23 +143,22 @@ export function ExtensionsPanel(props: ExtensionsPanelProps) {
         setVisualViewportHeight(null);
         return;
       }
-      const topOffset = asideRef.current?.getBoundingClientRect().top ?? 48;
+      const parentTop = asideRef.current?.parentElement?.getBoundingClientRect().top ?? 48;
+      const topOffset = Math.max(0, parentTop);
       const available = Math.max(220, Math.floor(vv.height - topOffset));
       // Only apply explicit height override when virtual keyboard visibly shrinks viewport
       if (vv.height < window.innerHeight - 60) {
-        setVisualViewportHeight(available);
+        setVisualViewportHeight((prev) => (prev === available ? prev : available));
       } else {
-        setVisualViewportHeight(null);
+        setVisualViewportHeight((prev) => (prev === null ? null : null));
       }
     };
     syncVv();
     vv.addEventListener('resize', syncVv);
-    vv.addEventListener('scroll', syncVv);
     return () => {
       vv.removeEventListener('resize', syncVv);
-      vv.removeEventListener('scroll', syncVv);
     };
-  }, [open, editor]);
+  }, [open, isEditing]);
 
   const handleCodeChange = useCallback((nextContent: string) => {
     setEditor((s) => {
@@ -218,14 +219,13 @@ export function ExtensionsPanel(props: ExtensionsPanelProps) {
     });
   };
 
-  const isEditing = editor !== null;
   const isExpanded = mobileExpanded || isEditing;
 
   const asideClasses = isEditing
     ? editorMaximized
       ? 'absolute inset-0 z-30 w-full h-full bg-[#11141c] flex flex-col overflow-hidden'
       : 'absolute inset-0 z-30 md:static md:z-auto w-full md:w-[min(920px,64vw)] lg:w-[min(1060px,68vw)] xl:w-[min(1200px,70vw)] h-full shrink-0 bg-[#11141c] md:border-l border-white/[0.1] flex flex-col overflow-hidden'
-    : `w-full md:w-[400px] lg:w-[440px] shrink-0 bg-[#11141c] border-t md:border-t-0 md:border-l border-white/[0.1] flex flex-col overflow-hidden transition-[height] duration-150 ${
+    : `w-full md:w-[400px] lg:w-[440px] shrink-0 bg-[#11141c] border-t md:border-t-0 md:border-l border-white/[0.1] flex flex-col overflow-hidden ${
         isExpanded ? 'h-full md:h-full' : 'h-[58dvh] md:h-full'
       }`;
 
@@ -431,14 +431,21 @@ export function ExtensionsPanel(props: ExtensionsPanelProps) {
 
           {/* Optional Bounded Drawers (never push or fight editor scroll) */}
           {(metaOpen || docsOpen || newFileOpen || editor.errorMessage || editorNotice) && (
-            <div className="px-2.5 pt-2 space-y-2 max-h-[42%] overflow-y-auto shrink-0 border-b border-white/[0.06] pb-2 bg-[#0f131b]">
+            <div className="px-2.5 pt-2 space-y-2 max-h-[55%] overflow-y-auto shrink-0 border-b border-white/[0.06] pb-2 bg-[#0f131b]">
               {newFileOpen && (
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
+                    autoFocus
                     placeholder="e.g. helpers.js or data.json"
                     value={newFileName}
                     onChange={(e) => setNewFileName(e.target.value)}
+                    onFocus={(e) => e.currentTarget.scrollIntoView({ block: 'nearest' })}
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    enterKeyHint="done"
                     className="flex-1 min-h-[38px] md:min-h-[30px] bg-[#090b10] border border-white/15 rounded px-2.5 text-base md:text-xs font-mono-tabular text-white focus:outline-none focus:border-blue-500"
                   />
                   <button
@@ -513,6 +520,10 @@ export function ExtensionsPanel(props: ExtensionsPanelProps) {
                             s ? { ...s, manifest: { ...s.manifest, id: e.target.value } } : s,
                           )
                         }
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
                         className="w-full min-h-[38px] md:min-h-[30px] bg-[#090b10] border border-white/10 rounded px-2.5 text-base md:text-xs font-mono-tabular text-neutral-200 disabled:opacity-50 focus:outline-none focus:border-blue-500"
                       />
                     </div>
@@ -529,6 +540,10 @@ export function ExtensionsPanel(props: ExtensionsPanelProps) {
                             s ? { ...s, manifest: { ...s.manifest, version: e.target.value } } : s,
                           )
                         }
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
                         className="w-full min-h-[38px] md:min-h-[30px] bg-[#090b10] border border-white/10 rounded px-2.5 text-base md:text-xs font-mono-tabular text-neutral-200 focus:outline-none focus:border-blue-500"
                       />
                     </div>
@@ -545,6 +560,10 @@ export function ExtensionsPanel(props: ExtensionsPanelProps) {
                             s ? { ...s, manifest: { ...s.manifest, entry: e.target.value } } : s,
                           )
                         }
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
                         className="w-full min-h-[38px] md:min-h-[30px] bg-[#090b10] border border-white/10 rounded px-2.5 text-base md:text-xs font-mono-tabular text-neutral-200 focus:outline-none focus:border-blue-500"
                       />
                     </div>

@@ -151,6 +151,9 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
 
   const openedEntry = openedFilePath ? workspace.entries[openedFilePath] ?? null : null;
 
+  const isEditingFile = openedEntry !== null;
+  const isTypingInTree = createMode !== null || renamingPath !== null;
+
   // Keep opened file valid if workspace reloads/switches projects
   useEffect(() => {
     if (openedFilePath && !workspace.entries[openedFilePath]) {
@@ -160,9 +163,9 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
     }
   }, [openedFilePath, workspace.entries]);
 
-  // Mobile soft keyboard viewport height adjustment while editing a file
+  // Mobile soft keyboard viewport height adjustment (for both file tree inputs and code editor)
   useEffect(() => {
-    if (!open || !openedEntry || typeof window === 'undefined' || !window.visualViewport) {
+    if (!open || typeof window === 'undefined' || !window.visualViewport) {
       setVisualViewportHeight(null);
       return;
     }
@@ -172,22 +175,21 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
         setVisualViewportHeight(null);
         return;
       }
-      const topOffset = asideRef.current?.getBoundingClientRect().top ?? 48;
+      const parentTop = asideRef.current?.parentElement?.getBoundingClientRect().top ?? 48;
+      const topOffset = Math.max(0, parentTop);
       const available = Math.max(220, Math.floor(vv.height - topOffset));
       if (vv.height < window.innerHeight - 60) {
-        setVisualViewportHeight(available);
+        setVisualViewportHeight((prev) => (prev === available ? prev : available));
       } else {
-        setVisualViewportHeight(null);
+        setVisualViewportHeight((prev) => (prev === null ? null : null));
       }
     };
     syncVv();
     vv.addEventListener('resize', syncVv);
-    vv.addEventListener('scroll', syncVv);
     return () => {
       vv.removeEventListener('resize', syncVv);
-      vv.removeEventListener('scroll', syncVv);
     };
-  }, [open, openedEntry]);
+  }, [open, isEditingFile]);
 
   const treeNodes = useMemo(() => buildWorkspaceTree(workspace.entries), [workspace.entries]);
   const entryCandidates = useMemo(() => getEntryCandidateFiles(workspace), [workspace]);
@@ -234,17 +236,19 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
 
   if (!open) return null;
 
-  const isEditingFile = openedEntry !== null;
   const isWorldLoading = busy || worldRuntime.status === 'loading';
   const fileCount = Object.values(workspace.entries).filter((e) => e.type === 'file').length;
+  const mobileKeyboardPinned = visualViewportHeight !== null;
 
   const asideClasses = isEditingFile
     ? editorMaximized
       ? 'absolute inset-0 z-30 w-full h-full bg-[#11141c] flex flex-col overflow-hidden'
       : 'absolute inset-0 z-30 md:static md:z-auto w-full md:w-[min(920px,64vw)] lg:w-[min(1060px,68vw)] xl:w-[min(1200px,70vw)] h-full shrink-0 bg-[#11141c] md:border-l border-white/[0.1] flex flex-col overflow-hidden'
-    : `w-full md:w-[400px] lg:w-[440px] shrink-0 bg-[#11141c] border-t md:border-t-0 md:border-l border-white/[0.1] flex flex-col overflow-hidden transition-[height] duration-150 ${
-        mobileExpanded ? 'h-full md:h-full' : 'h-[60dvh] md:h-full'
-      }`;
+    : mobileKeyboardPinned
+      ? 'absolute inset-x-0 top-0 z-30 md:static md:z-auto w-full md:w-[400px] lg:w-[440px] shrink-0 bg-[#11141c] border-t md:border-t-0 md:border-l border-white/[0.1] flex flex-col overflow-hidden'
+      : `w-full md:w-[400px] lg:w-[440px] shrink-0 bg-[#11141c] border-t md:border-t-0 md:border-l border-white/[0.1] flex flex-col overflow-hidden ${
+          mobileExpanded || isTypingInTree ? 'h-full md:h-full' : 'h-[60dvh] md:h-full'
+        }`;
 
   const handleSubmitCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -408,11 +412,17 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
                   autoFocus
                   value={renameValue}
                   onChange={(e) => setRenameValue(e.target.value)}
+                  onFocus={(e) => e.currentTarget.scrollIntoView({ block: 'nearest' })}
                   onKeyDown={(e) => {
                     if (e.key === 'Escape') setRenamingPath(null);
                   }}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  enterKeyHint="done"
                   aria-label={`New name for ${entry.path}`}
-                  className="flex-1 min-w-0 min-h-[30px] bg-[#090b10] border border-blue-500/50 rounded px-2 text-xs text-white font-mono-tabular focus:outline-none"
+                  className="flex-1 min-w-0 min-h-[36px] md:min-h-[30px] bg-[#090b10] border border-blue-500/50 rounded px-2 text-base md:text-xs text-white font-mono-tabular focus:outline-none"
                 />
                 <button
                   type="submit"
@@ -569,7 +579,7 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
       aria-label="World Workspace Panel"
       data-testid="world-drawer"
       style={
-        visualViewportHeight !== null && isEditingFile
+        visualViewportHeight !== null
           ? { height: `${visualViewportHeight}px`, bottom: 'auto' }
           : undefined
       }
@@ -1022,16 +1032,22 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
                       data-testid="world-create-input"
                       value={createInput}
                       onChange={(e) => setCreateInput(e.target.value)}
+                      onFocus={(e) => e.currentTarget.scrollIntoView({ block: 'nearest' })}
                       onKeyDown={(e) => {
                         if (e.key === 'Escape') setCreateMode(null);
                       }}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      enterKeyHint="done"
                       placeholder={
                         createMode === 'folder'
                           ? 'Folder name (e.g. models)'
                           : 'File name (e.g. main.js)'
                       }
                       aria-label={createMode === 'folder' ? 'New folder name' : 'New file name'}
-                      className="flex-1 min-w-0 min-h-[36px] md:min-h-[30px] bg-[#090b10] border border-white/15 rounded px-2.5 text-base md:text-xs font-mono-tabular text-white focus:outline-none focus:border-blue-500"
+                      className="flex-1 min-w-0 min-h-[38px] md:min-h-[30px] bg-[#090b10] border border-white/15 rounded px-2.5 text-base md:text-xs font-mono-tabular text-white focus:outline-none focus:border-blue-500"
                     />
                     <button
                       type="submit"

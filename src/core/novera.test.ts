@@ -1537,3 +1537,160 @@ test('SpatialOptimizer preserves transmissive MeshPhysicalMaterial and disables 
   opt.dispose();
 });
 
+test('ES module parser handles template literal interpolations, NBSP/BOM, arrow default exports, regex braces, rest destructuring, and generators', async () => {
+  const viewport = createHeadlessViewportStub();
+  const worldRuntime = new WorldRuntimeManager(viewport);
+
+  let ws = createEmptyWorkspace();
+  const add = (path: string, content: string) => {
+    const r = createWorkspaceFile(ws, path, { content });
+    assert.equal(r.ok, true, `Failed creating ${path}`);
+    if (r.ok) ws = r.workspace;
+  };
+
+  // Previously triggered `[Parsing] "helper.js": Unexpected token 'export'` or arrow syntax errors
+  add(
+    'helper.js',
+    `\uFEFF\u00A0const tag = \`cube-\${1 + 2}-\${({ x: 4 }).x}\`;
+if (tag.length > 0) /test{brace}/.test(tag);
+\u00A0export const [head, ...tail] = [10, 20, 30];
+export function* idGen() { yield tag; yield tail.join(','); }
+export async function* asyncGen() { yield 99; }
+export function createCube(THREE) {
+  const mesh = new THREE.Mesh(
+    new THREE.BoxGeometry(1, 1, 1),
+    new THREE.MeshStandardMaterial({ color: 0x00ff88 })
+  );
+  mesh.name = \`\${tag}-\${head}\`;
+  return mesh;
+}`,
+  );
+
+  add(
+    'arrowDefault.js',
+    `export default (v) => ({ doubled: v * 2 });`,
+  );
+
+  add(
+    'asyncArrowDefault.js',
+    `export default async (v) => v + 5;`,
+  );
+
+  add(
+    'nested/utils/classMod.js',
+    `export class PillarBuilder {
+  constructor(height) { this.height = height; }
+  build(THREE) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(1, this.height, 1));
+    m.name = 'ClassPillar';
+    return m;
+  }
+}`,
+  );
+
+  add(
+    'main.js',
+    `import * as THREE from 'three';
+import { createCube, idGen } from './helper.js';
+import fnSync from './arrowDefault.js';
+import fnAsync from './asyncArrowDefault.js';
+import { PillarBuilder } from './nested/utils/classMod.js';
+
+let tickCount = 0;
+let disposedCount = 0;
+
+export function getCounts() { return { tickCount, disposedCount }; }
+
+export async function activate({ scene, onUpdate, onDispose }) {
+  const cube = createCube(THREE);
+  const ids = Array.from(idGen());
+  cube.userData.ids = ids;
+  cube.userData.syncVal = fnSync(7).doubled;
+  cube.userData.asyncVal = await fnAsync(7);
+  scene.add(cube);
+
+  const pillar = new PillarBuilder(4).build(THREE);
+  scene.add(pillar);
+
+  onUpdate(() => { tickCount++; });
+  onDispose(() => { disposedCount++; });
+}`,
+  );
+
+  ws = setWorkspaceEntryFile(ws, 'main.js');
+  const res1 = await worldRuntime.run(ws);
+  assert.equal(res1.ok, true, res1.error);
+
+  const cube1 = viewport.scene.getObjectByName('cube-3-4-10');
+  assert.ok(cube1);
+  assert.deepEqual(cube1.userData.ids, ['cube-3-4', '20,30']);
+  assert.equal(cube1.userData.syncVal, 14);
+  assert.equal(cube1.userData.asyncVal, 12);
+  assert.ok(viewport.scene.getObjectByName('ClassPillar'));
+  assert.equal(viewport.getUpdateCount(), 1);
+
+  // Stop -> edit helper.js -> re-run -> verify updated code executes without stale cache or duplicate objects/listeners
+  await worldRuntime.stop();
+  assert.equal(viewport.scene.children.length, 0);
+  assert.equal(viewport.getUpdateCount(), 0);
+
+  ws = updateWorkspaceFileContent(
+    ws,
+    'helper.js',
+    `const tag = \`cube-\${2 + 5}\`;
+export function* idGen() { yield tag; }
+export function createCube(THREE) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2));
+  mesh.name = \`\${tag}-v2\`;
+  return mesh;
+}`,
+  );
+
+  const res2 = await worldRuntime.run(ws);
+  assert.equal(res2.ok, true, res2.error);
+  assert.equal(viewport.scene.getObjectByName('cube-3-4-10'), undefined);
+  assert.ok(viewport.scene.getObjectByName('cube-7-v2'));
+  assert.equal(viewport.getUpdateCount(), 1);
+
+  // Edit main.js and re-run again -> still only 1 update listener & 1 PillarBuilder mesh
+  ws = updateWorkspaceFileContent(
+    ws,
+    'main.js',
+    `import { createCube } from './helper.js';
+export function activate({ THREE, scene, onUpdate }) {
+  const c = createCube(THREE);
+  c.name = 'MainEditedCube';
+  scene.add(c);
+  onUpdate(() => {});
+}`,
+  );
+
+  const res3 = await worldRuntime.run(ws);
+  assert.equal(res3.ok, true, res3.error);
+  assert.equal(viewport.scene.children.filter((c) => c.name === 'MainEditedCube').length, 1);
+  assert.equal(viewport.getUpdateCount(), 1);
+
+  await worldRuntime.stop();
+});
+
+test('WorldRunner syntax diagnostics include exact file, stage, dependency path, and line for unclosed delimiters', async () => {
+  const viewport = createHeadlessViewportStub();
+  const worldRuntime = new WorldRuntimeManager(viewport);
+
+  let ws = createEmptyWorkspace();
+  ws = (createWorkspaceFile(ws, 'main.js', {
+    content: `import { x } from './helper.js';\nconsole.log(x);`,
+  }) as { ok: true; workspace: typeof ws }).workspace;
+  ws = (createWorkspaceFile(ws, 'helper.js', {
+    content: `const a = 1;\nexport function broken() {\n  return 42;\n`,
+  }) as { ok: true; workspace: typeof ws }).workspace;
+  ws = setWorkspaceEntryFile(ws, 'main.js');
+
+  const res = await worldRuntime.run(ws);
+  assert.equal(res.ok, false);
+  assert.match(res.error ?? '', /\[Parsing\]/);
+  assert.match(res.error ?? '', /"helper\.js":2:/);
+  assert.match(res.error ?? '', /imported by "main\.js"/);
+});
+
+
