@@ -23,46 +23,22 @@ const ADDON_REGISTRY: Record<string, Record<string, unknown>> = {
   'three/examples/jsm/controls/OrbitControls.js': { OrbitControls },
 };
 
-const LAZY_ADDON_LOADERS: Record<string, () => Promise<Record<string, unknown>>> = {
-  'environments/RoomEnvironment.js': () =>
-    import('three/addons/environments/RoomEnvironment.js') as Promise<Record<string, unknown>>,
-  'objects/Sky.js': () =>
-    import('three/addons/objects/Sky.js') as Promise<Record<string, unknown>>,
-  'objects/Water.js': () =>
-    import('three/addons/objects/Water.js') as Promise<Record<string, unknown>>,
-  'postprocessing/EffectComposer.js': () =>
-    import('three/addons/postprocessing/EffectComposer.js') as Promise<Record<string, unknown>>,
-  'postprocessing/RenderPass.js': () =>
-    import('three/addons/postprocessing/RenderPass.js') as Promise<Record<string, unknown>>,
-  'postprocessing/UnrealBloomPass.js': () =>
-    import('three/addons/postprocessing/UnrealBloomPass.js') as Promise<Record<string, unknown>>,
-  'postprocessing/OutputPass.js': () =>
-    import('three/addons/postprocessing/OutputPass.js') as Promise<Record<string, unknown>>,
-  'utils/BufferGeometryUtils.js': () =>
-    import('three/addons/utils/BufferGeometryUtils.js') as Promise<Record<string, unknown>>,
-  'loaders/FontLoader.js': () =>
-    import('three/addons/loaders/FontLoader.js') as Promise<Record<string, unknown>>,
-  'geometries/TextGeometry.js': () =>
-    import('three/addons/geometries/TextGeometry.js') as Promise<Record<string, unknown>>,
-  'loaders/KTX2Loader.js': () =>
-    import('three/addons/loaders/KTX2Loader.js') as Promise<Record<string, unknown>>,
-  'loaders/SVGLoader.js': () =>
-    import('three/addons/loaders/SVGLoader.js') as Promise<Record<string, unknown>>,
-  'loaders/EXRLoader.js': () =>
-    import('three/addons/loaders/EXRLoader.js') as Promise<Record<string, unknown>>,
-  'loaders/STLLoader.js': () =>
-    import('three/addons/loaders/STLLoader.js') as Promise<Record<string, unknown>>,
-  'loaders/PLYLoader.js': () =>
-    import('three/addons/loaders/PLYLoader.js') as Promise<Record<string, unknown>>,
-  'loaders/ColladaLoader.js': () =>
-    import('three/addons/loaders/ColladaLoader.js') as Promise<Record<string, unknown>>,
-  'controls/TransformControls.js': () =>
-    import('three/addons/controls/TransformControls.js') as Promise<Record<string, unknown>>,
-  'controls/PointerLockControls.js': () =>
-    import('three/addons/controls/PointerLockControls.js') as Promise<Record<string, unknown>>,
-  'controls/FlyControls.js': () =>
-    import('three/addons/controls/FlyControls.js') as Promise<Record<string, unknown>>,
-};
+// Vite statically transforms `import.meta.glob(...)` calls into lazy code-split chunks for the
+// full official `three/examples/jsm` / `three/addons` catalog (excluding files that import
+// external CDN URLs directly so production builds stay self-contained). Wrapping in try/catch
+// avoids `typeof import.meta.glob` (which stays undefined in browsers) while safely falling
+// back to `{}` in Node.js test environments where Vite transforms do not run.
+let GLOB_JSM_LOADERS: Record<string, () => Promise<Record<string, unknown>>> = {};
+try {
+  GLOB_JSM_LOADERS = import.meta.glob([
+    '/node_modules/three/examples/jsm/**/*.js',
+    '!/node_modules/three/examples/jsm/Addons.js',
+    '!/node_modules/three/examples/jsm/loaders/TTFLoader.js',
+    '!/node_modules/three/examples/jsm/libs/demuxer_mp4.js',
+  ]) as Record<string, () => Promise<Record<string, unknown>>>;
+} catch {
+  GLOB_JSM_LOADERS = {};
+}
 
 export function isThreeBareSpecifier(spec: string): boolean {
   return (
@@ -72,23 +48,76 @@ export function isThreeBareSpecifier(spec: string): boolean {
   );
 }
 
+export function isThreeAddonSpecifier(spec: string): boolean {
+  return spec.startsWith('three/addons/') || spec.startsWith('three/examples/jsm/');
+}
+
+function normalizeAddonSubPath(spec: string): string {
+  return spec
+    .replace(/^three\/addons\//, '')
+    .replace(/^three\/examples\/jsm\//, '');
+}
+
 export function resolveThreeAddonModule(spec: string): Record<string, unknown> | null {
-  return ADDON_REGISTRY[spec] ?? null;
+  if (ADDON_REGISTRY[spec]) return ADDON_REGISTRY[spec];
+  const subPath = normalizeAddonSubPath(spec);
+  return (
+    ADDON_REGISTRY[`three/addons/${subPath}`] ??
+    ADDON_REGISTRY[`three/examples/jsm/${subPath}`] ??
+    null
+  );
 }
 
 export async function resolveThreeAddonModuleAsync(
   spec: string,
 ): Promise<Record<string, unknown> | null> {
-  const syncMod = ADDON_REGISTRY[spec];
+  const syncMod = resolveThreeAddonModule(spec);
   if (syncMod) return syncMod;
+  if (!isThreeAddonSpecifier(spec)) return null;
 
-  const subPath = spec
-    .replace(/^three\/addons\//, '')
-    .replace(/^three\/examples\/jsm\//, '');
-  const loader = LAZY_ADDON_LOADERS[subPath];
-  if (!loader) return null;
+  const subPath = normalizeAddonSubPath(spec);
+  const candidates = subPath.endsWith('.js') ? [subPath] : [subPath, `${subPath}.js`];
 
-  const mod = await loader();
+  let mod: Record<string, unknown> | null = null;
+  for (const rel of candidates) {
+    const globKey = `/node_modules/three/examples/jsm/${rel}`;
+    const loader = GLOB_JSM_LOADERS[globKey];
+    if (loader) {
+      mod = await loader();
+      break;
+    }
+  }
+
+  // Node.js (`tsx --test`) fallback when Vite's `import.meta.glob` is not active
+  if (!mod && Object.keys(GLOB_JSM_LOADERS).length === 0) {
+    for (const rel of candidates) {
+      try {
+        mod = (await import(/* @vite-ignore */ `three/examples/jsm/${rel}`)) as Record<
+          string,
+          unknown
+        >;
+        break;
+      } catch {
+        // try next candidate
+      }
+    }
+  }
+
+  if (!mod) return null;
   ADDON_REGISTRY[spec] = mod;
+  ADDON_REGISTRY[`three/addons/${subPath}`] = mod;
+  ADDON_REGISTRY[`three/examples/jsm/${subPath}`] = mod;
   return mod;
+}
+
+export async function preloadThreeAddons(specs: Iterable<string>): Promise<void> {
+  const tasks: Array<Promise<unknown>> = [];
+  for (const spec of specs) {
+    if (isThreeAddonSpecifier(spec) && !resolveThreeAddonModule(spec)) {
+      tasks.push(resolveThreeAddonModuleAsync(spec));
+    }
+  }
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
+  }
 }

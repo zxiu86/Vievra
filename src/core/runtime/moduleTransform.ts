@@ -1,3 +1,13 @@
+export interface ScannedImportBinding {
+  imported: string;
+  local: string;
+}
+
+export interface ScannedReexportPair {
+  imported: string;
+  exported: string;
+}
+
 export interface ScannedImportExportSpec {
   kind: 'import' | 'reexport';
   specifier: string;
@@ -10,6 +20,11 @@ export interface ScannedImportExportSpec {
   localBindings: string[];
   reexportedNames: string[];
   hasStarReexport: boolean;
+  defaultBinding?: string;
+  namespaceBinding?: string;
+  namedBindings: ScannedImportBinding[];
+  namespaceExport?: string;
+  reexportPairs: ScannedReexportPair[];
 }
 
 export interface ScannedDynamicImport {
@@ -23,20 +38,32 @@ export interface ScannedExportStripSpan {
   start: number;
   end: number;
   replacement: string;
+  cjsReplacement: string;
 }
 
 export interface ScannedModuleInfo {
   staticImports: ScannedImportExportSpec[];
   dynamicImports: ScannedDynamicImport[];
+  importMetaSpans: Array<{ start: number; end: number }>;
   exportStripSpans: ScannedExportStripSpan[];
+  localExportPairs: Array<{ local: string; exported: string }>;
+  namedDefaultExport: string | null;
   declaredTopLevelIds: Set<string>;
   exportedNames: Set<string>;
   hasDefaultExport: boolean;
   usesTopLevelAwait: boolean;
 }
 
+export function isClassConstructor(value: unknown): boolean {
+  if (typeof value !== 'function') return false;
+  return /^\s*class(?:\s|\{|$)/.test(Function.prototype.toString.call(value));
+}
+
 export function resolveRelativeModulePath(fromFile: string, spec: string): string {
   const cleanSpec = spec.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (cleanSpec.startsWith('/')) {
+    return cleanSpec.replace(/^\/+/, '');
+  }
   const dirParts = fromFile.split('/').slice(0, -1);
   for (const part of cleanSpec.split('/')) {
     if (!part || part === '.') continue;
@@ -425,46 +452,139 @@ function tokenizeJs(source: string): Token[] {
   return tokens;
 }
 
-function collectPatternBindings(
+const STATEMENT_START_KEYWORDS = new Set([
+  'import',
+  'export',
+  'const',
+  'let',
+  'var',
+  'function',
+  'class',
+  'return',
+  'throw',
+  'if',
+  'for',
+  'while',
+  'do',
+  'switch',
+  'try',
+]);
+
+/**
+ * Parses a JS BindingPattern starting at `startIdx`, skipping any default-value
+ * initializers cleanly so expressions inside `{ a = fallback }` or `[x = expr]`
+ * are never confused with declared identifiers.
+ */
+function parseBindingPattern(
   tokens: Token[],
   startIdx: number,
   outIds: Set<string>,
 ): number {
   let idx = startIdx;
-  let depth = 0;
-  while (idx < tokens.length) {
-    const t = tokens[idx];
-    if (t.type === 'punc') {
-      if (t.value === '{' || t.value === '[') {
-        depth++;
+  if (idx >= tokens.length) return idx;
+
+  const first = tokens[idx];
+  if (first.type === 'id') {
+    outIds.add(first.value);
+    return idx + 1;
+  }
+
+  if (first.type === 'punc' && first.value === '[') {
+    idx++;
+    while (idx < tokens.length) {
+      const t = tokens[idx];
+      if (t.type === 'punc' && t.value === ']') {
+        return idx + 1;
+      }
+      if (t.type === 'punc' && t.value === ',') {
         idx++;
         continue;
       }
-      if (t.value === '}' || t.value === ']') {
-        depth--;
+      if (t.type === 'punc' && t.value === '...') {
         idx++;
-        if (depth <= 0) break;
+        idx = parseBindingPattern(tokens, idx, outIds);
         continue;
       }
-      if (t.value === '=' && depth === 0) break;
-      if ((t.value === ',' || t.value === ';') && depth === 0) break;
-      if (t.value === ':') {
+      idx = parseBindingPattern(tokens, idx, outIds);
+      // Optional default `= <expr>` before `,` or `]`
+      if (tokens[idx]?.type === 'punc' && tokens[idx].value === '=') {
         idx++;
-        continue;
+        idx = skipBalancedUntil(tokens, idx, ',', ']');
       }
     }
-    if (t.type === 'id') {
-      const next = tokens[idx + 1];
-      if (depth > 0 && next?.type === 'punc' && next.value === ':') {
-        idx += 2;
+    return idx;
+  }
+
+  if (first.type === 'punc' && first.value === '{') {
+    idx++;
+    while (idx < tokens.length) {
+      const t = tokens[idx];
+      if (t.type === 'punc' && t.value === '}') {
+        return idx + 1;
+      }
+      if (t.type === 'punc' && t.value === ',') {
+        idx++;
         continue;
       }
-      if (t.value !== 'true' && t.value !== 'false' && t.value !== 'null' && t.value !== 'undefined') {
-        outIds.add(t.value);
-      }
-      if (depth === 0) {
+      if (t.type === 'punc' && t.value === '...') {
         idx++;
-        break;
+        idx = parseBindingPattern(tokens, idx, outIds);
+        continue;
+      }
+      // Computed property `{ [keyExpr]: subPattern }`
+      if (t.type === 'punc' && t.value === '[') {
+        idx = skipBalancedAfterOpen(tokens, idx + 1, '[', ']');
+        if (tokens[idx]?.type === 'punc' && tokens[idx].value === ':') {
+          idx = parseBindingPattern(tokens, idx + 1, outIds);
+        }
+      } else if (t.type === 'id' || t.type === 'str' || t.type === 'num') {
+        if (tokens[idx + 1]?.type === 'punc' && tokens[idx + 1].value === ':') {
+          idx = parseBindingPattern(tokens, idx + 2, outIds);
+        } else if (t.type === 'id') {
+          outIds.add(t.value);
+          idx++;
+        } else {
+          idx++;
+        }
+      } else {
+        idx++;
+      }
+
+      if (tokens[idx]?.type === 'punc' && tokens[idx].value === '=') {
+        idx++;
+        idx = skipBalancedUntil(tokens, idx, ',', '}');
+      }
+    }
+    return idx;
+  }
+
+  return idx + 1;
+}
+
+function skipBalancedAfterOpen(
+  tokens: Token[],
+  startIdx: number,
+  _open: string,
+  close: string,
+): number {
+  let idx = startIdx;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 1;
+  while (idx < tokens.length) {
+    const t = tokens[idx];
+    if (t.type === 'tpl_head') brace++;
+    if (t.type === 'punc') {
+      if (t.value === '(') paren++;
+      else if (t.value === ')' && paren > 0) paren--;
+      else if (t.value === '{') brace++;
+      else if (t.value === '}' && brace > 0) brace--;
+      else if (t.value === '[') bracket++;
+      else if (t.value === ']') {
+        bracket--;
+        if (close === ']' && bracket <= 0 && paren === 0 && brace === 0) {
+          return idx + 1;
+        }
       }
     }
     idx++;
@@ -472,13 +592,103 @@ function collectPatternBindings(
   return idx;
 }
 
+function skipBalancedUntil(
+  tokens: Token[],
+  startIdx: number,
+  stopA: string,
+  stopB: string,
+): number {
+  let idx = startIdx;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  while (idx < tokens.length) {
+    const t = tokens[idx];
+    if (t.type === 'tpl_head') {
+      brace++;
+      idx++;
+      continue;
+    }
+    if (t.type === 'punc') {
+      if (paren === 0 && brace === 0 && bracket === 0 && (t.value === stopA || t.value === stopB)) {
+        return idx;
+      }
+      if (t.value === '(') paren++;
+      else if (t.value === ')' && paren > 0) paren--;
+      else if (t.value === '{') brace++;
+      else if (t.value === '}' && brace > 0) brace--;
+      else if (t.value === '[') bracket++;
+      else if (t.value === ']' && bracket > 0) bracket--;
+    }
+    idx++;
+  }
+  return idx;
+}
+
+/**
+ * Collects all identifiers bound in a `const`/`let`/`var` declaration list
+ * (e.g. `const a = 1, { b: c = fallback } = obj, [d] = arr;`).
+ */
+function collectDeclarationListBindings(
+  tokens: Token[],
+  startIdx: number,
+  outIds: Set<string>,
+): void {
+  let idx = startIdx;
+  while (idx < tokens.length) {
+    idx = parseBindingPattern(tokens, idx, outIds);
+    // Skip `= initializer` if present
+    if (tokens[idx]?.type === 'punc' && tokens[idx].value === '=') {
+      idx++;
+      let paren = 0;
+      let brace = 0;
+      let bracket = 0;
+      while (idx < tokens.length) {
+        const t = tokens[idx];
+        const prev = tokens[idx - 1];
+        if (
+          paren === 0 &&
+          brace === 0 &&
+          bracket === 0 &&
+          ((t.type === 'punc' && (t.value === ',' || t.value === ';')) ||
+            (prev &&
+              t.line > prev.line &&
+              t.type === 'id' &&
+              STATEMENT_START_KEYWORDS.has(t.value) &&
+              !(prev.type === 'punc' && (prev.value === '=' || prev.value === ',' || prev.value === '.'))))
+        ) {
+          break;
+        }
+        if (t.type === 'tpl_head') brace++;
+        if (t.type === 'punc') {
+          if (t.value === '(') paren++;
+          else if (t.value === ')' && paren > 0) paren--;
+          else if (t.value === '{') brace++;
+          else if (t.value === '}' && brace > 0) brace--;
+          else if (t.value === '[') bracket++;
+          else if (t.value === ']' && bracket > 0) bracket--;
+        }
+        idx++;
+      }
+    }
+    if (tokens[idx]?.type === 'punc' && tokens[idx].value === ',') {
+      idx++;
+      continue;
+    }
+    break;
+  }
+}
+
 export function scanEsModule(source: string): ScannedModuleInfo {
   const tokens = tokenizeJs(source);
   const staticImports: ScannedImportExportSpec[] = [];
   const dynamicImports: ScannedDynamicImport[] = [];
+  const importMetaSpans: Array<{ start: number; end: number }> = [];
   const exportStripSpans: ScannedExportStripSpan[] = [];
+  const localExportPairs: Array<{ local: string; exported: string }> = [];
   const declaredTopLevelIds = new Set<string>();
   const exportedNames = new Set<string>();
+  let namedDefaultExport: string | null = null;
   let hasDefaultExport = false;
   let usesTopLevelAwait = false;
 
@@ -505,6 +715,22 @@ export function scanEsModule(source: string): ScannedModuleInfo {
 
     if (!isPropertyName && tok.type === 'id' && tok.value === 'await' && atTopLevel) {
       usesTopLevelAwait = true;
+    }
+
+    // `import.meta` at any depth
+    if (
+      !isPropertyName &&
+      tok.type === 'id' &&
+      tok.value === 'import' &&
+      tokens[i + 1]?.type === 'punc' &&
+      tokens[i + 1].value === '.' &&
+      tokens[i + 2]?.type === 'id' &&
+      tokens[i + 2].value === 'meta'
+    ) {
+      importMetaSpans.push({
+        start: tok.start,
+        end: tokens[i + 2].end,
+      });
     }
 
     // Dynamic `import(...)` at any depth (never `import.meta` or `obj.import(`)
@@ -536,6 +762,9 @@ export function scanEsModule(source: string): ScannedModuleInfo {
       }
 
       const localBindings: string[] = [];
+      let defaultBinding: string | undefined;
+      let namespaceBinding: string | undefined;
+      const namedBindings: ScannedImportBinding[] = [];
       let j = i + 1;
 
       // Side-effect: `import './light.js'`
@@ -557,6 +786,8 @@ export function scanEsModule(source: string): ScannedModuleInfo {
           localBindings,
           reexportedNames: [],
           hasStarReexport: false,
+          namedBindings,
+          reexportPairs: [],
         });
         i = endIdx;
         continue;
@@ -574,20 +805,44 @@ export function scanEsModule(source: string): ScannedModuleInfo {
         }
         if (t.type === 'punc' && t.value === '{') {
           inBraces = true;
-        } else if (t.type === 'punc' && t.value === '}') {
+          j++;
+          continue;
+        }
+        if (t.type === 'punc' && t.value === '}') {
           inBraces = false;
-        } else if (t.type === 'id') {
-          if (t.value === 'as' && tokens[j + 1]?.type === 'id') {
-            localBindings.push(tokens[j + 1].value);
-            declaredTopLevelIds.add(tokens[j + 1].value);
-            j++;
-          } else if (
-            !(tokens[j + 1]?.type === 'id' && tokens[j + 1].value === 'as') &&
-            t.value !== 'type'
-          ) {
-            localBindings.push(t.value);
-            declaredTopLevelIds.add(t.value);
+          j++;
+          continue;
+        }
+        if (!inBraces && t.type === 'punc' && t.value === '*') {
+          if (tokens[j + 1]?.type === 'id' && tokens[j + 1].value === 'as' && tokens[j + 2]?.type === 'id') {
+            namespaceBinding = tokens[j + 2].value;
+            localBindings.push(namespaceBinding);
+            declaredTopLevelIds.add(namespaceBinding);
+            j += 3;
+            continue;
           }
+        }
+        if (t.type === 'id' && !inBraces) {
+          defaultBinding = t.value;
+          localBindings.push(defaultBinding);
+          declaredTopLevelIds.add(defaultBinding);
+          j++;
+          continue;
+        }
+        if (t.type === 'id' && inBraces) {
+          if (tokens[j + 1]?.type === 'id' && tokens[j + 1].value === 'as' && tokens[j + 2]?.type === 'id') {
+            const localName = tokens[j + 2].value;
+            namedBindings.push({ imported: t.value, local: localName });
+            localBindings.push(localName);
+            declaredTopLevelIds.add(localName);
+            j += 3;
+            continue;
+          }
+          namedBindings.push({ imported: t.value, local: t.value });
+          localBindings.push(t.value);
+          declaredTopLevelIds.add(t.value);
+          j++;
+          continue;
         }
         j++;
       }
@@ -609,6 +864,10 @@ export function scanEsModule(source: string): ScannedModuleInfo {
           localBindings,
           reexportedNames: [],
           hasStarReexport: false,
+          defaultBinding,
+          namespaceBinding,
+          namedBindings,
+          reexportPairs: [],
         });
         i = endIdx;
         continue;
@@ -626,21 +885,14 @@ export function scanEsModule(source: string): ScannedModuleInfo {
       if (next.type === 'id' && next.value === 'default') {
         hasDefaultExport = true;
         const afterDefault = tokens[i + 2];
-        const isNamedDecl =
-          (afterDefault?.type === 'id' &&
-            (afterDefault.value === 'function' || afterDefault.value === 'class') &&
-            tokens[i + 3]?.type === 'id') ||
-          (afterDefault?.type === 'id' &&
-            afterDefault.value === 'async' &&
-            tokens[i + 3]?.type === 'id' &&
-            tokens[i + 3].value === 'function' &&
-            tokens[i + 4]?.type === 'id');
+        let namedDeclId: string | null = null;
         if (
           afterDefault?.type === 'id' &&
           (afterDefault.value === 'function' || afterDefault.value === 'class') &&
           tokens[i + 3]?.type === 'id'
         ) {
-          declaredTopLevelIds.add(tokens[i + 3].value);
+          namedDeclId = tokens[i + 3].value;
+          declaredTopLevelIds.add(namedDeclId);
         } else if (
           afterDefault?.type === 'id' &&
           afterDefault.value === 'async' &&
@@ -648,21 +900,28 @@ export function scanEsModule(source: string): ScannedModuleInfo {
           tokens[i + 3].value === 'function' &&
           tokens[i + 4]?.type === 'id'
         ) {
-          declaredTopLevelIds.add(tokens[i + 4].value);
+          namedDeclId = tokens[i + 4].value;
+          declaredTopLevelIds.add(namedDeclId);
         }
-        if (isNamedDecl) {
+
+        if (namedDeclId) {
+          namedDefaultExport = namedDeclId;
           const defaultGap = source.slice(tok.start, afterDefault.start);
+          const pad = '\n'.repeat((defaultGap.match(/\n/g) || []).length);
           exportStripSpans.push({
             start: tok.start,
             end: afterDefault.start,
-            replacement: '\n'.repeat((defaultGap.match(/\n/g) || []).length),
+            replacement: pad,
+            cjsReplacement: pad,
           });
         } else {
           const defaultGap = source.slice(tok.start, next.end);
+          const pad = '\n'.repeat((defaultGap.match(/\n/g) || []).length);
           exportStripSpans.push({
             start: tok.start,
             end: next.end,
-            replacement: 'void' + '\n'.repeat((defaultGap.match(/\n/g) || []).length),
+            replacement: 'void' + pad,
+            cjsReplacement: 'const __defaultExport =' + pad,
           });
         }
         updateDepths(tok);
@@ -674,10 +933,12 @@ export function scanEsModule(source: string): ScannedModuleInfo {
         (next.value === 'function' || next.value === 'class' || next.value === 'const' || next.value === 'let' || next.value === 'var')
       ) {
         const gap = source.slice(tok.start, next.start);
+        const pad = '\n'.repeat((gap.match(/\n/g) || []).length);
         exportStripSpans.push({
           start: tok.start,
           end: next.start,
-          replacement: '\n'.repeat((gap.match(/\n/g) || []).length),
+          replacement: pad,
+          cjsReplacement: pad,
         });
         if (next.value === 'function' || next.value === 'class') {
           if (tokens[i + 2]?.type === 'id') {
@@ -686,7 +947,7 @@ export function scanEsModule(source: string): ScannedModuleInfo {
           }
         } else {
           const declIds = new Set<string>();
-          collectPatternBindings(tokens, i + 2, declIds);
+          collectDeclarationListBindings(tokens, i + 2, declIds);
           for (const id of declIds) {
             declaredTopLevelIds.add(id);
             exportedNames.add(id);
@@ -700,17 +961,20 @@ export function scanEsModule(source: string): ScannedModuleInfo {
         next.type === 'id' &&
         next.value === 'async' &&
         tokens[i + 2]?.type === 'id' &&
-        tokens[i + 2].value === 'function' &&
-        tokens[i + 3]?.type === 'id'
+        tokens[i + 2].value === 'function'
       ) {
         const gap = source.slice(tok.start, next.start);
+        const pad = '\n'.repeat((gap.match(/\n/g) || []).length);
         exportStripSpans.push({
           start: tok.start,
           end: next.start,
-          replacement: '\n'.repeat((gap.match(/\n/g) || []).length),
+          replacement: pad,
+          cjsReplacement: pad,
         });
-        declaredTopLevelIds.add(tokens[i + 3].value);
-        exportedNames.add(tokens[i + 3].value);
+        if (tokens[i + 3]?.type === 'id') {
+          declaredTopLevelIds.add(tokens[i + 3].value);
+          exportedNames.add(tokens[i + 3].value);
+        }
         updateDepths(tok);
         continue;
       }
@@ -718,7 +982,7 @@ export function scanEsModule(source: string): ScannedModuleInfo {
       // `export * from '...'` or `export * as ns from '...'`
       if (next.type === 'punc' && next.value === '*') {
         let j = i + 2;
-        let nsExport: string | null = null;
+        let nsExport: string | undefined;
         if (tokens[j]?.type === 'id' && tokens[j].value === 'as' && tokens[j + 1]?.type === 'id') {
           nsExport = tokens[j + 1].value;
           exportedNames.add(nsExport);
@@ -741,7 +1005,10 @@ export function scanEsModule(source: string): ScannedModuleInfo {
             column: tok.col,
             localBindings: [],
             reexportedNames: nsExport ? [nsExport] : [],
-            hasStarReexport: nsExport === null,
+            hasStarReexport: nsExport === undefined,
+            namedBindings: [],
+            namespaceExport: nsExport,
+            reexportPairs: [],
           });
           i = endIdx;
           continue;
@@ -750,6 +1017,7 @@ export function scanEsModule(source: string): ScannedModuleInfo {
 
       // `export { a, b as c }` or `export { a, b as c } from '...'`
       if (next.type === 'punc' && next.value === '{') {
+        const pairs: Array<{ local: string; exported: string }> = [];
         const names: string[] = [];
         let j = i + 2;
         while (j < tokens.length) {
@@ -760,13 +1028,14 @@ export function scanEsModule(source: string): ScannedModuleInfo {
           }
           if (t.type === 'id') {
             if (tokens[j + 1]?.type === 'id' && tokens[j + 1].value === 'as' && tokens[j + 2]?.type === 'id') {
-              names.push(tokens[j + 2].value);
-              exportedNames.add(tokens[j + 2].value);
-              j += 2;
-            } else {
-              names.push(t.value);
-              exportedNames.add(t.value);
+              const expName = tokens[j + 2].value;
+              pairs.push({ local: t.value, exported: expName });
+              names.push(expName);
+              j += 3;
+              continue;
             }
+            pairs.push({ local: t.value, exported: t.value });
+            names.push(t.value);
           }
           j++;
         }
@@ -775,6 +1044,10 @@ export function scanEsModule(source: string): ScannedModuleInfo {
           let endIdx = j + 1;
           if (tokens[endIdx + 1]?.type === 'punc' && tokens[endIdx + 1].value === ';') {
             endIdx++;
+          }
+          for (const n of names) {
+            exportedNames.add(n);
+            if (n === 'default') hasDefaultExport = true;
           }
           staticImports.push({
             kind: 'reexport',
@@ -788,20 +1061,28 @@ export function scanEsModule(source: string): ScannedModuleInfo {
             localBindings: [],
             reexportedNames: names,
             hasStarReexport: false,
+            namedBindings: [],
+            reexportPairs: pairs.map((p) => ({ imported: p.local, exported: p.exported })),
           });
           i = endIdx;
           continue;
         }
         // Local `export { a, b as c };`
+        for (const p of pairs) {
+          localExportPairs.push(p);
+          if (p.exported === 'default') hasDefaultExport = true;
+        }
         let endIdx = Math.max(i + 1, j - 1);
         if (tokens[endIdx + 1]?.type === 'punc' && tokens[endIdx + 1].value === ';') {
           endIdx++;
         }
         const stmt = source.slice(tok.start, tokens[endIdx].end);
+        const pad = '\n'.repeat((stmt.match(/\n/g) || []).length);
         exportStripSpans.push({
           start: tok.start,
           end: tokens[endIdx].end,
-          replacement: '\n'.repeat((stmt.match(/\n/g) || []).length),
+          replacement: pad,
+          cjsReplacement: pad,
         });
         i = endIdx;
         continue;
@@ -821,7 +1102,7 @@ export function scanEsModule(source: string): ScannedModuleInfo {
           declaredTopLevelIds.add(tokens[i + 1].value);
         }
       } else {
-        collectPatternBindings(tokens, i + 1, declaredTopLevelIds);
+        collectDeclarationListBindings(tokens, i + 1, declaredTopLevelIds);
       }
     }
 
@@ -831,7 +1112,10 @@ export function scanEsModule(source: string): ScannedModuleInfo {
   return {
     staticImports,
     dynamicImports,
+    importMetaSpans,
     exportStripSpans,
+    localExportPairs,
+    namedDefaultExport,
     declaredTopLevelIds,
     exportedNames,
     hasDefaultExport,
@@ -839,9 +1123,37 @@ export function scanEsModule(source: string): ScannedModuleInfo {
   };
 }
 
+function buildBindingStatementsFromSpec(
+  imp: ScannedImportExportSpec,
+  moduleExpr: string,
+  useDefaultProp: boolean,
+): string {
+  const parts: string[] = [];
+  if (imp.defaultBinding) {
+    parts.push(
+      useDefaultProp
+        ? `const ${imp.defaultBinding} = (${moduleExpr}.default !== undefined ? ${moduleExpr}.default : ${moduleExpr});`
+        : `const ${imp.defaultBinding} = ${moduleExpr};`,
+    );
+  }
+  if (imp.namespaceBinding) {
+    parts.push(`const ${imp.namespaceBinding} = ${moduleExpr};`);
+  }
+  if (imp.namedBindings.length > 0) {
+    const destruct = imp.namedBindings
+      .map((b) => (b.imported === b.local ? b.local : `${b.imported}: ${b.local}`))
+      .join(', ');
+    parts.push(`const { ${destruct} } = ${moduleExpr};`);
+  }
+  if (parts.length === 0) {
+    return useDefaultProp ? `${moduleExpr};` : '';
+  }
+  return parts.join(' ');
+}
+
 /**
- * Synchronous CommonJS-backed transformer used by `ExtensionRunner` (keeps synchronous API intact)
- * while fixing multiline imports, re-exports, and comment/string false positives using `scanEsModule`.
+ * Token/span-based module transformer for synchronous `ExtensionRunner` compilation.
+ * Never runs fragile regexes over strings, template literals, or comments.
  */
 export function transformJsModuleSource(source: string): string {
   const info = scanEsModule(source);
@@ -854,100 +1166,83 @@ export function transformJsModuleSource(source: string): string {
 
     if (imp.kind === 'import') {
       if (imp.specifier === 'three') {
-        if (stmtText.includes('{')) {
-          const inner = /\{([^}]+)\}/.exec(stmtText)?.[1] ?? '';
-          const mapped = inner
-            .split(',')
-            .map((s) => s.trim().replace(/\s+as\s+/g, ': '))
-            .filter(Boolean)
-            .join(', ');
-          replacements.push({
-            start: imp.statementStart,
-            end: imp.statementEnd,
-            text: (mapped ? `const { ${mapped} } = THREE;` : '') + padLines,
-          });
-        } else {
-          replacements.push({
-            start: imp.statementStart,
-            end: imp.statementEnd,
-            text: `/* THREE provided by runtime */${padLines}`,
-          });
-        }
-      } else {
-        const reqCall = `__require(${JSON.stringify(imp.specifier)})`;
-        const beforeFrom = stmtText.slice(0, imp.specStart - imp.statementStart).replace(/\bfrom\s*$/, '').replace(/^import\s*/, '').trim();
-        let codeOut = '';
-        if (!beforeFrom) {
-          codeOut = `${reqCall};`;
-        } else if (beforeFrom.startsWith('*')) {
-          const nsName = beforeFrom.replace(/^\*\s*as\s+/, '').trim();
-          codeOut = `const ${nsName} = ${reqCall};`;
-        } else if (beforeFrom.startsWith('{')) {
-          const inner = /\{([^}]+)\}/.exec(beforeFrom)?.[1] ?? '';
-          const mapped = inner
-            .split(',')
-            .map((s) => s.trim().replace(/\s+as\s+/g, ': '))
-            .filter(Boolean)
-            .join(', ');
-          codeOut = `const { ${mapped} } = ${reqCall};`;
-        } else {
-          const commaIdx = beforeFrom.indexOf(',');
-          if (commaIdx === -1) {
-            codeOut = `const ${beforeFrom} = (${reqCall}.default !== undefined ? ${reqCall}.default : ${reqCall});`;
-          } else {
-            const defName = beforeFrom.slice(0, commaIdx).trim();
-            const rest = beforeFrom.slice(commaIdx + 1).trim();
-            const partA = `const ${defName} = (${reqCall}.default !== undefined ? ${reqCall}.default : ${reqCall});`;
-            let partB = '';
-            if (rest.startsWith('*')) {
-              const nsName = rest.replace(/^\*\s*as\s+/, '').trim();
-              partB = ` const ${nsName} = ${reqCall};`;
-            } else if (rest.startsWith('{')) {
-              const inner = /\{([^}]+)\}/.exec(rest)?.[1] ?? '';
-              const mapped = inner
-                .split(',')
-                .map((s) => s.trim().replace(/\s+as\s+/g, ': '))
-                .filter(Boolean)
-                .join(', ');
-              partB = ` const { ${mapped} } = ${reqCall};`;
-            }
-            codeOut = partA + partB;
-          }
-        }
+        const stmt = buildBindingStatementsFromSpec(imp, '__runtime.THREE', false);
         replacements.push({
           start: imp.statementStart,
           end: imp.statementEnd,
-          text: codeOut + padLines,
+          text: stmt + padLines,
         });
+      } else {
+        const reqExpr = `__require(${JSON.stringify(imp.specifier)})`;
+        const needsTemp =
+          (imp.defaultBinding && (imp.namespaceBinding || imp.namedBindings.length > 0)) ||
+          (imp.namespaceBinding && imp.namedBindings.length > 0);
+        if (needsTemp) {
+          const tempVar = `__mod_${imp.statementStart}`;
+          const stmt = `const ${tempVar} = ${reqExpr}; ` + buildBindingStatementsFromSpec(imp, tempVar, true);
+          replacements.push({
+            start: imp.statementStart,
+            end: imp.statementEnd,
+            text: stmt + padLines,
+          });
+        } else {
+          const stmt = buildBindingStatementsFromSpec(imp, reqExpr, true);
+          replacements.push({
+            start: imp.statementStart,
+            end: imp.statementEnd,
+            text: stmt + padLines,
+          });
+        }
       }
     } else {
-      // reexport
-      const reqCall = `__require(${JSON.stringify(imp.specifier)})`;
+      const reqExpr = `__require(${JSON.stringify(imp.specifier)})`;
       if (imp.hasStarReexport) {
         replacements.push({
           start: imp.statementStart,
           end: imp.statementEnd,
-          text: `Object.assign(exports, ${reqCall});${padLines}`,
+          text: `Object.assign(exports, ${reqExpr});${padLines}`,
         });
-      } else {
-        const inner = /\{([^}]+)\}/.exec(stmtText)?.[1] ?? '';
-        const assigns = inner
-          .split(',')
-          .map((s) => {
-            const parts = s.trim().split(/\s+as\s+/);
-            const src = parts[0]?.trim();
-            const dst = (parts[1] ?? parts[0])?.trim();
-            return src && dst ? `exports.${dst} = ${reqCall}.${src};` : '';
-          })
-          .filter(Boolean)
+      } else if (imp.namespaceExport) {
+        replacements.push({
+          start: imp.statementStart,
+          end: imp.statementEnd,
+          text: `exports[${JSON.stringify(imp.namespaceExport)}] = ${reqExpr};${padLines}`,
+        });
+      } else if (imp.reexportPairs.length > 0) {
+        const tempVar = `__reexp_${imp.statementStart}`;
+        const assigns = imp.reexportPairs
+          .map((p) => `exports[${JSON.stringify(p.exported)}] = ${tempVar}[${JSON.stringify(p.imported)}];`)
           .join(' ');
         replacements.push({
           start: imp.statementStart,
           end: imp.statementEnd,
-          text: assigns + padLines,
+          text: `{ const ${tempVar} = ${reqExpr}; ${assigns} }${padLines}`,
+        });
+      } else {
+        replacements.push({
+          start: imp.statementStart,
+          end: imp.statementEnd,
+          text: `${reqExpr};${padLines}`,
         });
       }
     }
+  }
+
+  for (const exp of info.exportStripSpans) {
+    replacements.push({
+      start: exp.start,
+      end: exp.end,
+      text: exp.cjsReplacement,
+    });
+  }
+
+  for (const dyn of info.dynamicImports) {
+    const gap = source.slice(dyn.importStart + 6, dyn.parenOpenEnd - 1);
+    replacements.push({
+      start: dyn.importStart,
+      end: dyn.parenOpenEnd,
+      text: `__import(${gap}`,
+    });
   }
 
   let code = source;
@@ -956,35 +1251,21 @@ export function transformJsModuleSource(source: string): string {
     code = code.slice(0, r.start) + r.text + code.slice(r.end);
   }
 
-  const exportedNames = Array.from(info.exportedNames);
-  const namedExportLines: string[] = [];
-  code = code.replace(/^\s*export\s+\{([^}]+)\}\s*;?/gm, (_m, specifiers: string) => {
-    for (const rawSpec of specifiers.split(',')) {
-      const trimmed = rawSpec.trim();
-      if (!trimmed) continue;
-      const parts = trimmed.split(/\s+as\s+/);
-      const localName = parts[0].trim();
-      const exportName = (parts[1] ?? parts[0]).trim();
-      if (localName && exportName) {
-        namedExportLines.push(
-          `if (typeof ${localName} !== 'undefined') exports.${exportName} = ${localName};`,
-        );
-      }
-    }
-    return '';
-  });
-
-  code = code.replace(
-    /\bexport\s+(async\s+)?function\s+([A-Za-z_$][\w$]*)/g,
-    (_m, asyncKw = '', fnName) => `${asyncKw}function ${fnName}`,
-  );
-  code = code.replace(/\bexport\s+(const|let|var)\s+([A-Za-z_$][\w$]*)/g, '$1 $2');
-  code = code.replace(/\bexport\s+class\s+([A-Za-z_$][\w$]*)/g, 'class $1');
-  code = code.replace(/\bexport\s+default\s+/g, 'const __defaultExport = ');
-
-  const exportLines = exportedNames
-    .map((n) => `if (typeof ${n} !== 'undefined') exports.${n} = ${n};`)
-    .concat(namedExportLines)
+  const exportLines = Array.from(info.exportedNames)
+    .map((n) => `if (typeof ${n} !== 'undefined') exports[${JSON.stringify(n)}] = ${n};`)
+    .concat(
+      info.localExportPairs.map(
+        (p) =>
+          `if (typeof ${p.local} !== 'undefined') exports[${JSON.stringify(p.exported)}] = ${p.local};`,
+      ),
+    )
+    .concat(
+      info.namedDefaultExport
+        ? [
+            `if (typeof ${info.namedDefaultExport} !== 'undefined') exports.default = ${info.namedDefaultExport};`,
+          ]
+        : [],
+    )
     .join('\n');
 
   const runtimeKeys = [
@@ -1001,15 +1282,12 @@ export function transformJsModuleSource(source: string): string {
   const runtimePrelude =
     runtimeKeys.length > 0 ? `const { ${runtimeKeys.join(', ')} } = __runtime;` : '';
 
-  return `
-    "use strict";
-    ${runtimePrelude}
-    ${code}
-    ${exportLines}
-    if (typeof __defaultExport !== 'undefined') {
-      exports.default = __defaultExport;
-    }
-    if (typeof activate === 'function' && !exports.activate) exports.activate = activate;
-    if (typeof deactivate === 'function' && !exports.deactivate) exports.deactivate = deactivate;
-  `;
+  return (
+    `"use strict"; ${runtimePrelude} ` +
+    code +
+    `\n${exportLines}\n` +
+    `if (typeof __defaultExport !== 'undefined') { exports.default = __defaultExport; }\n` +
+    `if (typeof activate === 'function' && !exports.activate) exports.activate = activate;\n` +
+    `if (typeof deactivate === 'function' && !exports.deactivate) exports.deactivate = deactivate;\n`
+  );
 }

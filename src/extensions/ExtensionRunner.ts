@@ -1,8 +1,20 @@
 import {
+  isClassConstructor,
   resolveRelativeModulePath,
   transformJsModuleSource,
 } from '../core/runtime/moduleTransform';
-import { resolveThreeAddonModule } from '../core/runtime/threeAddons';
+import {
+  isThreeAddonSpecifier,
+  resolveThreeAddonModule,
+  resolveThreeAddonModuleAsync,
+} from '../core/runtime/threeAddons';
+import type { WorldWorkspaceData, WorldWorkspaceEntry } from '../core/types';
+import {
+  createWorldModuleSession,
+  validateJsSyntax,
+  validateWorldWorkspaceGraph,
+  type WorldModuleRunSession,
+} from '../world/WorldModuleLoader';
 import type {
   ExtensionFile,
   ExtensionFileKind,
@@ -14,6 +26,7 @@ import type {
 export interface CompiledExtensionModule {
   activate: (ctx: NoveraRuntimeContext) => void | Promise<void>;
   deactivate?: () => void | Promise<void>;
+  dispose?: () => void;
 }
 
 export function inferFileKind(path: string): ExtensionFileKind {
@@ -65,6 +78,50 @@ export function normalizeManifest(
   };
 }
 
+function resolveExtensionModulePath(
+  files: Record<string, ExtensionFile>,
+  fromFile: string,
+  spec: string,
+): string | null {
+  const resolved = resolveRelativeModulePath(fromFile, spec);
+  const candidates = [
+    resolved,
+    `${resolved}.js`,
+    `${resolved}.mjs`,
+    `${resolved}.json`,
+    `${resolved}/index.js`,
+    `${resolved}/index.mjs`,
+  ];
+  for (const candidate of candidates) {
+    if (files[candidate]) return candidate;
+  }
+  return null;
+}
+
+function extensionFilesToWorkspace(
+  manifest: ExtensionManifest,
+  files: Record<string, ExtensionFile>,
+): WorldWorkspaceData {
+  const entries: Record<string, WorldWorkspaceEntry> = {};
+  for (const [path, file] of Object.entries(files)) {
+    const cleanPath = path.replace(/^\/+/, '');
+    entries[cleanPath] = {
+      path: cleanPath,
+      type: 'file',
+      content: file.content,
+      encoding: 'text',
+      updatedAt: file.updatedAt,
+    };
+  }
+  return {
+    entryFile: manifest.entry.replace(/^\/+/, ''),
+    entries,
+  };
+}
+
+/**
+ * Synchronous extension compiler (used for instant manifest/syntax checks and synchronous tests).
+ */
 export function compileExtensionFiles(
   manifest: ExtensionManifest,
   files: Record<string, ExtensionFile>,
@@ -105,14 +162,24 @@ export function compileExtensionFiles(
     moduleCache.set(filePath, module.exports);
 
     const localRequire = (spec: string): Record<string, unknown> => {
+      if (spec === 'three') return runtime.THREE as unknown as Record<string, unknown>;
       const addon = resolveThreeAddonModule(spec);
       if (addon) return addon;
-      const resolved = resolveRelativeModulePath(filePath, spec);
-      if (files[resolved]) return loadModule(resolved, runtime);
-      if (files[`${resolved}.js`]) return loadModule(`${resolved}.js`, runtime);
-      if (files[`${resolved}.mjs`]) return loadModule(`${resolved}.mjs`, runtime);
-      if (files[`${resolved}.json`]) return loadModule(`${resolved}.json`, runtime);
+      const targetPath = resolveExtensionModulePath(files, filePath, spec);
+      if (targetPath) return loadModule(targetPath, runtime);
       throw new Error(`Cannot resolve "${spec}" from "${filePath}".`);
+    };
+
+    const localDynamicImport = async (spec: string): Promise<Record<string, unknown>> => {
+      if (spec === 'three') return runtime.THREE as unknown as Record<string, unknown>;
+      if (isThreeAddonSpecifier(spec)) {
+        const addon = await resolveThreeAddonModuleAsync(spec);
+        if (!addon) throw new Error(`Three.js addon "${spec}" is not available.`);
+        return addon;
+      }
+      const targetPath = resolveExtensionModulePath(files, filePath, spec);
+      if (targetPath) return loadModule(targetPath, runtime);
+      throw new Error(`Cannot resolve dynamic import "${spec}" from "${filePath}".`);
     };
 
     const wrapped = transformJsModuleSource(file.content);
@@ -121,6 +188,7 @@ export function compileExtensionFiles(
       'exports',
       'require',
       '__require',
+      '__import',
       '__runtime',
       wrapped,
     ) as (
@@ -128,19 +196,21 @@ export function compileExtensionFiles(
       e: Record<string, unknown>,
       req: (s: string) => Record<string, unknown>,
       lreq: (s: string) => Record<string, unknown>,
+      dyn: (s: string) => Promise<Record<string, unknown>>,
       rt: NoveraRuntimeContext,
     ) => void;
 
-    fn(module, module.exports, localRequire, localRequire, runtime);
+    fn(module, module.exports, localRequire, localRequire, localDynamicImport, runtime);
     return module.exports;
   };
 
-  // Pre-validate syntax of every .js file before returning compiled runner
+  // Pre-validate syntax of every .js / .json file before returning compiled runner
   try {
     for (const file of Object.values(files)) {
-      if (file.kind === 'js') {
-        const checkBody = transformJsModuleSource(file.content);
-        new Function('module', 'exports', 'require', '__require', '__runtime', checkBody);
+      if (file.kind === 'json') {
+        JSON.parse(file.content || '{}');
+      } else if (file.kind === 'js') {
+        validateJsSyntax(file.path, file.content);
       }
     }
   } catch (err) {
@@ -163,17 +233,65 @@ export function compileExtensionFiles(
         if (typeof exportsObj.activate === 'function') {
           await (exportsObj.activate as (c: NoveraRuntimeContext) => void | Promise<void>)(ctx);
         } else if (typeof def === 'function') {
-          await def(ctx);
+          if (isClassConstructor(def)) {
+            const staticActivate = (
+              def as unknown as { activate?: (c: NoveraRuntimeContext) => void | Promise<void> }
+            ).activate;
+            if (typeof staticActivate === 'function') {
+              await staticActivate(ctx);
+            }
+          } else {
+            await def(ctx);
+          }
         } else if (def && typeof def.activate === 'function') {
           await def.activate(ctx);
         }
-        // Note: top-level scripts without an explicit `activate()` already executed above with `scene`, `THREE`, etc.!
       },
       deactivate: async () => {
         const entryExports = moduleCache.get(manifest.entry);
         if (entryExports && typeof entryExports.deactivate === 'function') {
           await (entryExports.deactivate as () => void | Promise<void>)();
         }
+      },
+    },
+  };
+}
+
+/**
+ * Full native ES Module extension compiler supporting the complete Three.js + addons API,
+ * top-level await, `import.meta`, dynamic `import()`, live circular bindings, and exact
+ * file:line diagnostics while keeping the exact `activate({ THREE, scene, ... })` contract.
+ */
+export async function compileExtensionFilesAsync(
+  manifest: ExtensionManifest,
+  files: Record<string, ExtensionFile>,
+): Promise<{ ok: true; module: CompiledExtensionModule } | { ok: false; error: string }> {
+  const workspace = extensionFilesToWorkspace(manifest, files);
+  const valid = validateWorldWorkspaceGraph(workspace);
+  if (!valid.ok) {
+    return valid;
+  }
+
+  let session: WorldModuleRunSession | null = null;
+  const ensureSession = (): WorldModuleRunSession => {
+    if (!session) {
+      session = createWorldModuleSession(workspace, {}, valid.scannedCache);
+    }
+    return session;
+  };
+
+  return {
+    ok: true,
+    module: {
+      activate: async (ctx: NoveraRuntimeContext) => {
+        await ensureSession().activate(ctx);
+      },
+      deactivate: async () => {
+        await session?.deactivate();
+      },
+      dispose: () => {
+        session?.dispose();
+        session = null;
       },
     },
   };

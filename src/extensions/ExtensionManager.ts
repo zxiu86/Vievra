@@ -3,6 +3,7 @@ import { TypedEventEmitter } from '../core/events/TypedEventEmitter';
 import type { NoveraViewport } from '../core/runtime/NoveraViewport';
 import {
   compileExtensionFiles,
+  compileExtensionFilesAsync,
   validateManifest,
   type CompiledExtensionModule,
 } from './ExtensionRunner';
@@ -88,7 +89,7 @@ export class ExtensionManager {
     if (!entry) return { ok: false, error: `Extension "${id}" not found.` };
     if (entry.status === 'active') return { ok: true };
 
-    const compiled = compileExtensionFiles(entry.manifest, entry.files);
+    const compiled = await compileExtensionFilesAsync(entry.manifest, entry.files);
     if (!compiled.ok) {
       entry.status = 'error';
       entry.errorMessage = compiled.error;
@@ -198,7 +199,7 @@ export class ExtensionManager {
       return { ok: false, error: entry.errorMessage };
     }
 
-    const compiled = compileExtensionFiles(manifest, files);
+    const compiled = await compileExtensionFilesAsync(manifest, files);
     const now = Date.now();
     entry.manifest = structuredClone(manifest);
     entry.files = structuredClone(files);
@@ -321,6 +322,11 @@ export class ExtensionManager {
       }
     }
     entry.disposers = [];
+    try {
+      entry.compiled?.dispose?.();
+    } catch (err) {
+      console.error(`[ExtensionManager] session dispose error for "${id}":`, err);
+    }
   }
 
   private emitChanged(): void {

@@ -1,4 +1,5 @@
 import {
+  isClassConstructor,
   resolveWorkspaceModulePathSafe,
   scanEsModule,
   type ScannedImportExportSpec,
@@ -185,6 +186,14 @@ function buildSyntaxValidationSource(source: string, info: ScannedModuleInfo): s
       start: exp.start,
       end: exp.end,
       text: exp.replacement,
+    });
+  }
+
+  for (const meta of info.importMetaSpans) {
+    replacements.push({
+      start: meta.start,
+      end: meta.end,
+      text: '({url:""})',
     });
   }
 
@@ -784,7 +793,16 @@ export function createWorldModuleSession(
         if (typeof mod.activate === 'function') {
           await (mod.activate as (c: NoveraRuntimeContext) => void | Promise<void>)(ctx);
         } else if (typeof def === 'function') {
-          await def(ctx);
+          if (isClassConstructor(def)) {
+            const staticActivate = (
+              def as unknown as { activate?: (c: NoveraRuntimeContext) => void | Promise<void> }
+            ).activate;
+            if (typeof staticActivate === 'function') {
+              await staticActivate(ctx);
+            }
+          } else {
+            await def(ctx);
+          }
         } else if (def && typeof def.activate === 'function') {
           await def.activate(ctx);
         }

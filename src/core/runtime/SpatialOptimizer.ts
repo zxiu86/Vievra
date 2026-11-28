@@ -125,6 +125,7 @@ function isMeshEligibleForStaticBatch(mesh: THREE.Mesh): boolean {
   }
   if (mat.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile) return false;
   if (mat.transparent || mat.opacity < 1 || mat.alphaTest > 0) return false;
+  if ('transmission' in mat && (mat as THREE.MeshPhysicalMaterial).transmission > 0) return false;
   if ('wireframe' in mat && (mat as THREE.MeshStandardMaterial).wireframe) return false;
   if (mesh.morphTargetInfluences && mesh.morphTargetInfluences.length > 0) return false;
   if (mesh.customDepthMaterial || mesh.customDistanceMaterial) return false;
@@ -531,6 +532,21 @@ export class SpatialOptimizer {
           if (this.dynamicExcluded.has(mesh.uuid)) {
             hasDynamicOrLight = true;
           }
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const m of mats) {
+            if (
+              m &&
+              ((m as THREE.ShaderMaterial).isShaderMaterial ||
+                (m as THREE.RawShaderMaterial).isRawShaderMaterial ||
+                m.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile)
+            ) {
+              hasDynamicOrLight = true;
+              break;
+            }
+          }
+          if (mesh.morphTargetInfluences && mesh.morphTargetInfluences.length > 0) {
+            hasDynamicOrLight = true;
+          }
           if (mesh.geometry) {
             if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
             if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
@@ -882,6 +898,21 @@ export class SpatialOptimizer {
       meshes.push(mesh);
       if (mesh.castShadow) candidateShadowMeshes.push(mesh);
       if (this.dynamicExcluded.has(mesh.uuid)) {
+        hasDynamicOrLight = true;
+      }
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        if (
+          m &&
+          ((m as THREE.ShaderMaterial).isShaderMaterial ||
+            (m as THREE.RawShaderMaterial).isRawShaderMaterial ||
+            m.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile)
+        ) {
+          hasDynamicOrLight = true;
+          break;
+        }
+      }
+      if (mesh.morphTargetInfluences && mesh.morphTargetInfluences.length > 0) {
         hasDynamicOrLight = true;
       }
 

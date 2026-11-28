@@ -1159,3 +1159,381 @@ test('AdaptiveResolutionController updates levels cleanly when setMaxPixelRatio 
   assert.equal(ctrl.getPixelRatio(), 1.25);
   assert.equal(ctrl.setMaxPixelRatio(1.25), null);
 });
+
+test('ExtensionRunner & ExtensionManager support genuine THREE aliases, full addons, destructuring, class defaults, index.js subfolders, import.meta, top-level await, and dynamic import()', async () => {
+  const viewport = createHeadlessViewportStub();
+  const manager = new ExtensionManager(viewport);
+  const now = Date.now();
+
+  const shaderText = `
+    // Comment with export default and import foo from './fake.js';
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `;
+
+  const syncCompiled = compileExtensionFiles(
+    {
+      id: 'ext.sync-check',
+      name: 'Sync Check',
+      version: '1.0.0',
+      author: 'Tester',
+      description: 'Verifies span-based CJS transform',
+      entry: 'index.js',
+    },
+    {
+      'index.js': {
+        path: 'index.js',
+        kind: 'js',
+        updatedAt: now,
+        content: `
+          import CustomThree, { MeshPhysicalMaterial } from 'three';
+          import { type, value as renamedVal } from './utils';
+          import { labelFromTemplate } from './utils/strings.js';
+          export const { fov = camera.fov, nested: { speed } = { speed: 2 } } = { };
+          export function activate({ THREE, scene }) {
+            if (CustomThree !== THREE) throw new Error('THREE alias mismatch');
+            if (type !== 'sensor' || renamedVal !== 42) throw new Error('Bad subfolder/type import');
+            if (!labelFromTemplate.includes('export default ')) throw new Error('Template literal corrupted');
+            const m = new CustomThree.Mesh(
+              new CustomThree.BoxGeometry(1, 1, 1),
+              new MeshPhysicalMaterial({ color: 0x22d3ee, clearcoat: 0.8 }),
+            );
+            m.name = 'SyncExtMesh_' + speed;
+            scene.add(m);
+          }
+        `,
+      },
+      'utils/index.js': {
+        path: 'utils/index.js',
+        kind: 'js',
+        updatedAt: now,
+        content: `
+          const type = 'sensor';
+          const value = 42;
+          export { type, value };
+        `,
+      },
+      'utils/strings.js': {
+        path: 'utils/strings.js',
+        kind: 'js',
+        updatedAt: now,
+        content: `
+          // export const fakeExport = 1;
+          export const labelFromTemplate = "safe export default string";
+        `,
+      },
+    },
+  );
+  assert.equal(syncCompiled.ok, true);
+  if (syncCompiled.ok) {
+    await syncCompiled.module.activate({
+      THREE,
+      scene: viewport.scene,
+      camera: viewport.camera,
+      renderer: viewport.renderer,
+      controls: viewport.controls,
+      files: Object.freeze({}),
+      onUpdate: () => () => {},
+      onDispose: () => {},
+    });
+    assert.equal(viewport.scene.children.some((c) => c.name === 'SyncExtMesh_2'), true);
+    viewport.scene.clear();
+  }
+
+  // Now verify full async native ESM ExtensionManager lifecycle with previously missing addons,
+  // top-level await, import.meta, export default class, dynamic import, onUpdate, and onDispose.
+  const fullExt: StoredExtension = {
+    manifest: {
+      id: 'ext.native-three',
+      name: 'Native Three Features',
+      version: '1.0.0',
+      author: 'Tester',
+      description: 'Pure JS and native Three.js features in extensions',
+      entry: 'main.js',
+    },
+    files: {
+      'main.js': {
+        path: 'main.js',
+        kind: 'js',
+        updatedAt: now,
+        content: `
+          import * as T from 'three';
+          import DefThree from 'three';
+          import { Sky } from 'three/addons/objects/Sky.js';
+          import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+          import * as BufferGeometryUtils from 'three/addons/utils/BufferGeometryUtils.js';
+          import { RigBuilder, makeLights } from './scenes';
+          export * as Shaders from './shaders/custom.js';
+
+          const metaCheck = typeof import.meta === 'object';
+          const delayedCfg = await Promise.resolve({ count: 5 });
+
+          export default class ExtensionDefaultClass {
+            describe() { return 'not invoked without new'; }
+          }
+
+          export async function activate({ THREE, scene, onUpdate, onDispose }) {
+            if (!metaCheck) throw new Error('import.meta missing');
+            if (DefThree !== THREE || T.Mesh !== THREE.Mesh || T.Cache !== THREE.Cache || T.REVISION !== THREE.REVISION) {
+              throw new Error('Duplicate THREE instance');
+            }
+            if (typeof Sky !== 'function') throw new Error('Sky addon missing');
+            if (typeof RoundedBoxGeometry !== 'function') throw new Error('RoundedBoxGeometry missing');
+            if (typeof BufferGeometryUtils.mergeGeometries !== 'function') throw new Error('BufferGeometryUtils missing');
+
+            const rig = new RigBuilder(THREE);
+            const root = rig.buildGroup();
+            root.add(makeLights(THREE));
+
+            const dyn = await import('./dynamic/instanced.js');
+            const inst = dyn.createInstancedPillar(THREE, delayedCfg.count);
+            root.add(inst);
+
+            const shaderMod = await import('./shaders/custom.js');
+            const shaderMesh = shaderMod.createShaderQuad(THREE);
+            if (!shaderMesh.material.vertexShader.includes('gl_Position')) {
+              throw new Error('Shader source mutated');
+            }
+            root.add(shaderMesh);
+
+            scene.add(root);
+
+            const stopUpdate = onUpdate((dt) => {
+              root.rotation.y += dt * 0.5;
+            });
+
+            onDispose(() => {
+              stopUpdate();
+              scene.remove(root);
+            });
+          }
+        `,
+      },
+      'scenes/index.js': {
+        path: 'scenes/index.js',
+        kind: 'js',
+        updatedAt: now,
+        content: `
+          export class RigBuilder {
+            constructor(THREE) { this.THREE = THREE; }
+            buildGroup() {
+              const g = new this.THREE.Group();
+              g.name = 'NativeExtGroup';
+              return g;
+            }
+          }
+          export function makeLights(THREE) {
+            const g = new THREE.Group();
+            g.add(new THREE.DirectionalLight(0xffffff, 1.5));
+            g.add(new THREE.PointLight(0x38bdf8, 2, 20));
+            g.add(new THREE.SpotLight(0xfbbf24, 2));
+            g.add(new THREE.AmbientLight(0x404040, 0.4));
+            g.add(new THREE.HemisphereLight(0xa5c8ff, 0x1e222b, 0.5));
+            return g;
+          }
+        `,
+      },
+      'dynamic/instanced.js': {
+        path: 'dynamic/instanced.js',
+        kind: 'js',
+        updatedAt: now,
+        content: `
+          const createInstancedPillar = (THREE, count) => {
+            const inst = new THREE.InstancedMesh(
+              new THREE.BoxGeometry(0.5, 0.5, 0.5),
+              new THREE.MeshPhysicalMaterial({ color: 0x8b5cf6, transmission: 0.5, roughness: 0.2 }),
+              count,
+            );
+            inst.name = 'NativeExtInstanced';
+            return inst;
+          };
+          export { createInstancedPillar as default, createInstancedPillar };
+        `,
+      },
+      'shaders/custom.js': {
+        path: 'shaders/custom.js',
+        kind: 'js',
+        updatedAt: now,
+        content: `
+          const vertexShader = ${JSON.stringify(shaderText)};
+          const fragmentShader = "varying vec2 vUv; void main() { gl_FragColor = vec4(vUv, 1.0, 1.0); }";
+          export function createShaderQuad(THREE) {
+            const mat = new THREE.ShaderMaterial({ vertexShader, fragmentShader });
+            const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat);
+            mesh.name = 'NativeExtShader';
+            return mesh;
+          }
+        `,
+      },
+    },
+    versions: [],
+    enabled: false,
+    updatedAt: now,
+  };
+
+  assert.equal(manager.installOrReplace(fullExt).ok, true);
+  const actRes = await manager.activate('ext.native-three');
+  assert.equal(actRes.ok, true, actRes.error);
+  const group = viewport.scene.getObjectByName('NativeExtGroup');
+  assert.ok(group);
+  assert.ok(viewport.scene.getObjectByName('NativeExtInstanced'));
+  assert.ok(viewport.scene.getObjectByName('NativeExtShader'));
+  assert.equal(viewport.getUpdateCount(), 1);
+
+  viewport.tick(0.1, 0.1);
+  assert.ok(group.rotation.y > 0);
+
+  await manager.disable('ext.native-three');
+  assert.equal(viewport.getUpdateCount(), 0);
+  assert.equal(viewport.scene.getObjectByName('NativeExtGroup'), undefined);
+});
+
+test('WorldRunner supports native Three.js capabilities (ShaderMaterial, RawShaderMaterial, AnimationMixer, Skeleton, Raycaster, WebGLRenderTarget, import.meta, index.js subfolders, export default class)', async () => {
+  const viewport = createHeadlessViewportStub();
+  const worldRuntime = new WorldRuntimeManager(viewport);
+
+  let ws = createEmptyWorkspace();
+  const add = (path: string, content: string) => {
+    const r = createWorkspaceFile(ws, path, { content });
+    assert.equal(r.ok, true, `Failed creating ${path}`);
+    if (r.ok) ws = r.workspace;
+  };
+
+  add(
+    'world/core/index.js',
+    `
+      import * as T from 'three';
+      import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+      import { CopyShader } from 'three/addons/shaders/CopyShader.js';
+
+      export const hasAddons = typeof ShaderPass === 'function' && Boolean(CopyShader);
+      export const { fov = 60, keepDefault = 10 } = {};
+
+      export function buildSkeletonRig() {
+        const boneRoot = new T.Bone();
+        const boneChild = new T.Bone();
+        boneRoot.add(boneChild);
+        const skeleton = new T.Skeleton([boneRoot, boneChild]);
+        const clip = new T.AnimationClip('spin', 1, [
+          new T.NumberKeyframeTrack('.rotation[y]', [0, 1], [0, Math.PI]),
+        ]);
+        const mesh = new T.Mesh(
+          new T.BoxGeometry(1, 2, 1),
+          new T.MeshPhysicalMaterial({ color: 0xf43f5e, clearcoat: 1, roughness: 0.1 }),
+        );
+        mesh.name = 'RiggedHeroMesh';
+        const mixer = new T.AnimationMixer(mesh);
+        mixer.clipAction(clip).play();
+        return { mesh, mixer, skeleton };
+      }
+    `,
+  );
+
+  add(
+    'main.js',
+    `
+      import * as THREE_NS from 'three';
+      import THREE_DEF from 'three';
+      import { hasAddons, fov, keepDefault, buildSkeletonRig } from './world/core';
+
+      const metaOk = typeof import.meta === 'object';
+
+      export default class HelperClassNotEntryFn {
+        constructor() { this.ready = true; }
+      }
+
+      export function activate({ THREE, scene, camera, onUpdate, onDispose }) {
+        if (!metaOk) throw new Error('import.meta failed');
+        if (THREE_DEF !== THREE || THREE_NS.Mesh !== THREE.Mesh || THREE_NS.Cache !== THREE.Cache) {
+          throw new Error('Duplicate THREE instance');
+        }
+        if (!hasAddons) throw new Error('ShaderPass / CopyShader failed');
+        if (fov !== 60 || keepDefault !== 10) throw new Error('Destructuring default failed');
+
+        const { mesh, mixer, skeleton } = buildSkeletonRig();
+        const rawMat = new THREE.RawShaderMaterial({
+          vertexShader: 'precision highp float; attribute vec3 position; uniform mat4 modelViewMatrix; uniform mat4 projectionMatrix; void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+          fragmentShader: 'precision highp float; void main() { gl_FragColor = vec4(0.2, 0.8, 1.0, 1.0); }',
+        });
+        const rawMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), rawMat);
+        rawMesh.name = 'RawShaderMesh';
+
+        const rt = new THREE.WebGLRenderTarget(64, 64);
+        const raycaster = new THREE.Raycaster();
+        raycaster.set(new THREE.Vector3(0, 0, 5), new THREE.Vector3(0, 0, -1));
+        const hits = raycaster.intersectObject(mesh, false);
+        if (!Array.isArray(hits) || skeleton.bones.length !== 2) {
+          throw new Error('Raycaster or Skeleton check failed');
+        }
+
+        scene.add(mesh);
+        scene.add(rawMesh);
+
+        onUpdate((dt) => {
+          mixer.update(dt);
+          mesh.userData.rtSize = rt.width;
+        });
+
+        onDispose(() => {
+          mixer.stopAllAction();
+          skeleton.dispose();
+          rt.dispose();
+        });
+      }
+    `,
+  );
+
+  ws = setWorkspaceEntryFile(ws, 'main.js');
+  const res = await worldRuntime.run(ws);
+  assert.equal(res.ok, true, res.error);
+  assert.ok(viewport.scene.getObjectByName('RiggedHeroMesh'));
+  assert.ok(viewport.scene.getObjectByName('RawShaderMesh'));
+
+  viewport.tick(0.25, 0.25);
+  assert.equal(viewport.scene.getObjectByName('RiggedHeroMesh')?.userData.rtSize, 64);
+
+  await worldRuntime.stop();
+  assert.equal(viewport.scene.children.length, 0);
+});
+
+test('SpatialOptimizer preserves transmissive MeshPhysicalMaterial and disables static-bounds group culling on ShaderMaterial subtrees', () => {
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 1000);
+  camera.position.set(0, 0, 10);
+  camera.lookAt(0, 0, 0);
+  camera.updateMatrixWorld();
+
+  const opt = new SpatialOptimizer(scene);
+
+  // 8 transmissive MeshPhysicalMaterial meshes must NOT be flattened into static proxies
+  const glassGeo = new THREE.BoxGeometry(1, 1, 1);
+  const glassMat = new THREE.MeshPhysicalMaterial({ color: 0xffffff, transmission: 0.9, ior: 1.5 });
+  for (let i = 0; i < 8; i++) {
+    const m = new THREE.Mesh(glassGeo, glassMat);
+    m.position.set(i * 2, 0, 0);
+    scene.add(m);
+  }
+
+  // Group containing 5 ShaderMaterial meshes far from origin must NOT be falsely group-culled
+  // because vertex shaders may displace geometry beyond local static bounding boxes
+  const shaderGroup = new THREE.Group();
+  shaderGroup.position.set(500, 0, 0);
+  const shaderMat = new THREE.ShaderMaterial();
+  for (let i = 0; i < 5; i++) {
+    shaderGroup.add(new THREE.Mesh(glassGeo, shaderMat));
+  }
+  scene.add(shaderGroup);
+
+  opt.rebuild();
+  assert.equal(opt.getStats().batchedSourceMeshes, 0);
+
+  opt.preRender(camera, true, true, 720);
+  assert.equal(shaderGroup.visible, true);
+  opt.postRender();
+
+  opt.dispose();
+});
+
