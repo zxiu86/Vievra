@@ -23,19 +23,21 @@ export interface ExtensionVersionSnapshot {
   version: string;
   manifest: ExtensionManifest;
   files: Record<string, ExtensionFile>;
+  folders?: string[];
   savedAt: number;
 }
 
 export interface StoredExtension {
   manifest: ExtensionManifest;
   files: Record<string, ExtensionFile>;
+  folders?: string[];
   versions: ExtensionVersionSnapshot[];
   enabled: boolean;
   updatedAt: number;
 }
 
 /**
- * Minimal runtime host context passed into extension JavaScript.
+ * Minimal runtime host context passed into extension and world JavaScript.
  * Exposes native Three.js directly without proprietary world-building APIs.
  */
 export interface NoveraRuntimeContext {
@@ -49,11 +51,18 @@ export interface NoveraRuntimeContext {
   onDispose: (callback: () => void) => void;
 }
 
-export type ExtensionStatus = 'installed' | 'active' | 'disabled' | 'error';
+export type ExtensionStatus =
+  | 'installed'
+  | 'initializing'
+  | 'running'
+  | 'stopping'
+  | 'disabled'
+  | 'failed';
 
 export interface ExtensionRecord {
   manifest: ExtensionManifest;
   files: Record<string, ExtensionFile>;
+  folders?: string[];
   versions: ExtensionVersionSnapshot[];
   status: ExtensionStatus;
   errorMessage?: string;
@@ -85,9 +94,8 @@ export function activate({ THREE, scene, onUpdate, onDispose }) {
     mesh.rotation.y += delta * 0.6;
   });
 
-  // Optional cleanup when extension is stopped or reloaded:
-  // onDispose(() => {
-  //   scene.remove(group);
-  // });
+  onDispose(() => {
+    // Custom cleanup hook (owned scene objects, loops, and timers are cleaned automatically)
+  });
 }
 `;

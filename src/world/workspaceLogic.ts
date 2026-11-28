@@ -413,6 +413,31 @@ export function setWorkspaceEntryFile(
   };
 }
 
+export function listWorkspaceFolders(workspace: WorldWorkspaceData): string[] {
+  return Object.values(workspace.entries)
+    .filter((e) => e.type === 'folder')
+    .map((e) => e.path)
+    .sort((a, b) => a.localeCompare(b));
+}
+
+export function moveWorkspaceEntry(
+  workspace: WorldWorkspaceData,
+  sourcePathRaw: string,
+  targetFolderRaw: string,
+): { ok: true; workspace: WorldWorkspaceData; newPath: string } | { ok: false; error: string } {
+  const sourcePath = normalizeWorkspacePath(sourcePathRaw);
+  if (!sourcePath) {
+    return { ok: false, error: 'Invalid source path.' };
+  }
+  const baseName = sourcePath.split('/').pop() ?? sourcePath;
+  const cleanFolder = targetFolderRaw.trim() ? normalizeWorkspacePath(targetFolderRaw) : '';
+  if (cleanFolder === null) {
+    return { ok: false, error: 'Invalid target folder.' };
+  }
+  const nextPath = cleanFolder ? `${cleanFolder}/${baseName}` : baseName;
+  return renameWorkspaceEntry(workspace, sourcePath, nextPath);
+}
+
 export function getEntryCandidateFiles(workspace: WorldWorkspaceData): string[] {
   return Object.values(workspace.entries)
     .filter((e) => e.type === 'file' && isJavaScriptEntryCandidate(e.path))

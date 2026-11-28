@@ -1,6 +1,10 @@
 import * as THREE from 'three';
 import { TypedEventEmitter } from '../core/events/TypedEventEmitter';
 import { AssetResourceCache } from '../core/runtime/AssetResourceCache';
+import {
+  ExecutionScope,
+  type ExecutionViewportAdapter,
+} from '../core/runtime/ExecutionScope';
 import { InitializationScheduler } from '../core/runtime/InitializationScheduler';
 import { disposeObject3DResources, type NoveraViewport } from '../core/runtime/NoveraViewport';
 import type { WorldWorkspaceData } from '../core/types';
@@ -8,12 +12,18 @@ import type { NoveraRuntimeContext } from '../extensions/ExtensionTypes';
 import {
   createWorldModuleSession,
   validateWorldWorkspaceGraph,
+  type WorldModuleActivateOptions,
   type WorldModuleRunSession,
 } from './WorldModuleLoader';
 
 export const WORLD_RUNTIME_OWNER_ID = '__novera_world__';
 
-export type WorldRuntimeStatus = 'idle' | 'loading' | 'running' | 'error';
+export type WorldRuntimeStatus =
+  | 'idle'
+  | 'initializing'
+  | 'running'
+  | 'stopping'
+  | 'failed';
 
 export interface WorldRuntimeState {
   status: WorldRuntimeStatus;
@@ -30,7 +40,10 @@ export interface WorldRuntimeEvents extends Record<string, unknown> {
 }
 
 export interface CompiledWorldProgram {
-  activate: (ctx: NoveraRuntimeContext) => void | Promise<void>;
+  activate: (
+    ctx: NoveraRuntimeContext,
+    options?: WorldModuleActivateOptions,
+  ) => void | Promise<void>;
   deactivate?: () => void | Promise<void>;
   dispose?: () => void;
 }
@@ -77,8 +90,8 @@ function buildCompiledProgramFromValidation(
     ok: true,
     entryFile: valid.entryFile,
     program: {
-      activate: async (ctx: NoveraRuntimeContext) => {
-        await ensureSession().activate(ctx);
+      activate: async (ctx: NoveraRuntimeContext, options?: WorldModuleActivateOptions) => {
+        await ensureSession().activate(ctx, options);
       },
       deactivate: async () => {
         await session?.deactivate();
@@ -115,7 +128,7 @@ export class WorldRuntimeManager {
   private viewport: NoveraViewport;
   private state: WorldRuntimeState = { status: 'idle', entryFile: null };
   private compiled: CompiledWorldProgram | null = null;
-  private disposers: Array<() => void> = [];
+  private activeScope: ExecutionScope | null = null;
   private restoreUrlModifier: (() => void) | null = null;
   private restoreLoadingHooks: (() => void) | null = null;
   private activeChildTagger: ((event: { child: THREE.Object3D }) => void) | null = null;
@@ -142,14 +155,15 @@ export class WorldRuntimeManager {
 
     this.initScheduler.cancelPending();
     (this.viewport as { cancelPendingInit?: () => void }).cancelPendingInit?.();
+    this.activeScope?.markAbort();
 
-    await this.stop({ suppressEmit: true });
+    await this.teardownActiveExecution({ suppressEmit: true });
     if (seq !== this.runSeq) {
       return { ok: false, error: 'World run superseded.' };
     }
 
     this.state = {
-      status: 'loading',
+      status: 'initializing',
       entryFile: workspace.entryFile,
       loadingStage: 'Preparing workspace assets...',
       itemsLoaded: 0,
@@ -157,16 +171,16 @@ export class WorldRuntimeManager {
     };
     this.emitState();
 
-    // Yield once so the loading indicator paints cleanly before heavy work begins
+    // Yield once so the initializing indicator paints cleanly before heavy work begins
     await yieldToBrowserUi();
     if (seq !== this.runSeq) {
-      return { ok: false, error: 'World run superseded.' };
+      return { ok: false, error: 'World run stopped or superseded.' };
     }
 
     const prep = await this.assetCache.prepareWorkspaceAssets(
       workspace,
       (loaded, total, currentPath) => {
-        if (seq !== this.runSeq || this.state.status !== 'loading') return;
+        if (seq !== this.runSeq || this.state.status !== 'initializing') return;
         this.state = {
           ...this.state,
           loadingStage: total > 0 ? `Preparing assets (${loaded}/${total})` : 'Preparing workspace...',
@@ -178,11 +192,11 @@ export class WorldRuntimeManager {
       },
     );
     if (seq !== this.runSeq) {
-      return { ok: false, error: 'World run superseded.' };
+      return { ok: false, error: 'World run stopped or superseded.' };
     }
 
     this.state = {
-      status: 'loading',
+      status: 'initializing',
       entryFile: workspace.entryFile,
       loadingStage: 'Linking modules...',
       itemsLoaded: 0,
@@ -196,12 +210,13 @@ export class WorldRuntimeManager {
       this.initScheduler,
     );
     if (seq !== this.runSeq) {
-      return { ok: false, error: 'World run superseded.' };
+      if (compiled.ok) compiled.program.dispose?.();
+      return { ok: false, error: 'World run stopped or superseded.' };
     }
 
     if (!compiled.ok) {
       this.state = {
-        status: 'error',
+        status: 'failed',
         entryFile: workspace.entryFile,
         errorMessage: compiled.error,
       };
@@ -209,64 +224,63 @@ export class WorldRuntimeManager {
       return { ok: false, error: compiled.error };
     }
 
+    const scope = new ExecutionScope({
+      ownerId: WORLD_RUNTIME_OWNER_ID,
+      kind: 'world',
+      viewport: this.viewport as unknown as ExecutionViewportAdapter,
+      files: Object.freeze(prep.filesMap),
+      onUpdateError: (err) => {
+        if (seq !== this.runSeq) return;
+        this.handleRuntimeError(workspace.entryFile, err);
+      },
+      disposeObjectResources: disposeObject3DResources,
+    });
+
     this.compiled = compiled.program;
+    this.activeScope = scope;
     this.installAssetUrlModifier(prep.assetUrlMap);
     this.installLoadingProgressHooks(seq);
 
-    const ctx: NoveraRuntimeContext = {
-      THREE,
-      scene: this.viewport.scene,
-      camera: this.viewport.camera,
-      renderer: this.viewport.renderer,
-      controls: this.viewport.controls,
-      files: Object.freeze(prep.filesMap),
-      onUpdate: (fn) => {
-        const unsub = this.viewport.registerUpdate(WORLD_RUNTIME_OWNER_ID, fn, (err) => {
-          this.handleRuntimeError(workspace.entryFile, err);
-        });
-        this.disposers.push(unsub);
-        return unsub;
-      },
-      onDispose: (fn) => {
-        this.disposers.push(fn);
-      },
-    };
-
-    // Keep world-ownership tagging active for both synchronous activate() AND deferred async loader callbacks
+    // Belt-and-suspenders child tagger while this world execution is active
     const onChildAddedTag = (event: { child: THREE.Object3D }) => {
       if (event.child.userData?.__noveraCoreHelper) return;
+      if (scope.isAborted() || seq !== this.runSeq) return;
       const activeExt = (
         this.viewport as { getActiveTaggingExtension?: () => string | null }
       ).getActiveTaggingExtension?.();
       if (activeExt && activeExt !== WORLD_RUNTIME_OWNER_ID) return;
       event.child.userData.__noveraWorldOwned = true;
       event.child.userData.__noveraExtensionId = WORLD_RUNTIME_OWNER_ID;
+      event.child.userData.__noveraExecutionId = scope.executionId;
     };
     this.activeChildTagger = onChildAddedTag;
     this.viewport.scene.addEventListener('childadded', onChildAddedTag);
 
     try {
       this.state = {
-        status: 'loading',
+        status: 'initializing',
         entryFile: compiled.entryFile,
         loadingStage: 'Initializing world...',
       };
       this.emitState();
 
       this.viewport.setActiveTaggingExtension(WORLD_RUNTIME_OWNER_ID);
-      await compiled.program.activate(ctx);
+      await compiled.program.activate(scope.ctx, {
+        isAborted: () => scope.isAborted() || seq !== this.runSeq,
+        scopedGlobals: scope.scopedGlobals,
+      });
       this.viewport.setActiveTaggingExtension(null);
 
-      if (seq !== this.runSeq) {
-        await this.stop({ suppressEmit: true });
-        return { ok: false, error: 'World run superseded.' };
+      if (seq !== this.runSeq || scope.isAborted()) {
+        await this.teardownActiveExecution({ suppressEmit: true });
+        return { ok: false, error: 'World run stopped or superseded.' };
       }
 
       if (performance.now() - runStartMs > 12) {
         await yieldToBrowserUi();
-        if (seq !== this.runSeq) {
-          await this.stop({ suppressEmit: true });
-          return { ok: false, error: 'World run superseded.' };
+        if (seq !== this.runSeq || scope.isAborted()) {
+          await this.teardownActiveExecution({ suppressEmit: true });
+          return { ok: false, error: 'World run stopped or superseded.' };
         }
       }
 
@@ -279,9 +293,9 @@ export class WorldRuntimeManager {
       vpAny.notifySceneUpdated?.();
       await vpAny.compileShadersNonBlocking?.();
 
-      if (seq !== this.runSeq) {
-        await this.stop({ suppressEmit: true });
-        return { ok: false, error: 'World run superseded.' };
+      if (seq !== this.runSeq || scope.isAborted()) {
+        await this.teardownActiveExecution({ suppressEmit: true });
+        return { ok: false, error: 'World run stopped or superseded.' };
       }
 
       const worldInitMs = Math.round((performance.now() - runStartMs) * 100) / 100;
@@ -300,10 +314,14 @@ export class WorldRuntimeManager {
       return { ok: true };
     } catch (err) {
       this.viewport.setActiveTaggingExtension(null);
-      await this.stop({ preserveError: true });
+      if (seq !== this.runSeq || scope.isAborted()) {
+        await this.teardownActiveExecution({ suppressEmit: true });
+        return { ok: false, error: 'World run stopped or superseded.' };
+      }
+      await this.teardownActiveExecution({ preserveError: true, suppressEmit: true });
       const message = err instanceof Error ? err.message : String(err);
       this.state = {
-        status: 'error',
+        status: 'failed',
         entryFile: workspace.entryFile,
         errorMessage: message,
       };
@@ -315,8 +333,44 @@ export class WorldRuntimeManager {
   async stop(
     options: { preserveError?: boolean; entryFile?: string | null; suppressEmit?: boolean } = {},
   ): Promise<void> {
+    // Advance runSeq so any in-flight run() immediately aborts instead of creating a zombie world
+    const stopSeq = ++this.runSeq;
+    this.activeScope?.markAbort();
+
+    if (!options.preserveError && !options.suppressEmit) {
+      this.state = {
+        status: 'stopping',
+        entryFile: options.entryFile !== undefined ? options.entryFile : this.state.entryFile,
+        errorMessage: undefined,
+      };
+      this.emitState();
+    }
+
+    await this.teardownActiveExecution(options);
+
+    if (stopSeq !== this.runSeq) {
+      // A newer run() started while stopping; do not overwrite its state with 'idle'.
+      return;
+    }
+
+    if (!options.preserveError && !options.suppressEmit) {
+      this.state = {
+        status: 'idle',
+        entryFile: options.entryFile !== undefined ? options.entryFile : this.state.entryFile,
+        errorMessage: undefined,
+      };
+      this.emitState();
+    }
+  }
+
+  private async teardownActiveExecution(
+    options: { preserveError?: boolean; entryFile?: string | null; suppressEmit?: boolean } = {},
+  ): Promise<void> {
     this.initScheduler.cancelPending();
     (this.viewport as { cancelPendingInit?: () => void }).cancelPendingInit?.();
+
+    const scope = this.activeScope;
+    scope?.markAbort();
 
     if (this.activeChildTagger) {
       this.viewport.scene.removeEventListener('childadded', this.activeChildTagger);
@@ -333,31 +387,30 @@ export class WorldRuntimeManager {
       this.restoreUrlModifier = null;
     }
 
-    if (this.compiled) {
+    const program = this.compiled;
+    this.compiled = null;
+    this.activeScope = null;
+
+    if (program) {
       try {
-        await this.compiled.deactivate?.();
+        await program.deactivate?.();
       } catch (err) {
         console.error('[WorldRuntime] deactivate error:', err);
       }
       try {
-        this.compiled.dispose?.();
+        program.dispose?.();
       } catch (err) {
         console.error('[WorldRuntime] module session dispose error:', err);
       }
-      this.compiled = null;
     }
 
     this.viewport.removeUpdatesForExtension(WORLD_RUNTIME_OWNER_ID);
-    for (const fn of this.disposers) {
-      try {
-        fn();
-      } catch (err) {
-        console.error('[WorldRuntime] dispose callback error:', err);
-      }
-    }
-    this.disposers = [];
 
-    // Remove & dispose objects created by the world's previous script run, leaving extension objects untouched
+    if (scope) {
+      scope.dispose({ cleanupSceneObjects: true });
+    }
+
+    // Final safety sweep for any world-owned children tagged on the shared scene
     const toRemove = this.viewport.scene.children.filter(
       (c) => !c.userData?.__noveraCoreHelper && c.userData?.__noveraWorldOwned === true,
     );
@@ -366,23 +419,21 @@ export class WorldRuntimeManager {
       disposeObject3DResources(obj);
     }
 
-    if (!options.preserveError && !options.suppressEmit) {
-      this.state = {
-        status: 'idle',
-        entryFile: options.entryFile ?? this.state.entryFile,
-        errorMessage: undefined,
-      };
-      this.emitState();
+    if (this.viewport.getActiveTaggingExtension?.() === WORLD_RUNTIME_OWNER_ID) {
+      this.viewport.setActiveTaggingExtension(null);
     }
+
     (this.viewport as { notifyWorldStopped?: () => void }).notifyWorldStopped?.();
     this.viewport.requestRender();
+    void options;
   }
 
   dispose(): void {
     this.runSeq++;
+    this.activeScope?.markAbort();
     this.initScheduler.dispose();
     this.assetCache.dispose();
-    void this.stop();
+    void this.teardownActiveExecution({ suppressEmit: true });
   }
 
   private installLoadingProgressHooks(seq: number): void {
@@ -406,7 +457,7 @@ export class WorldRuntimeManager {
     mgr.onStart = (url, loaded, total) => {
       prevOnStart?.(url, loaded, total);
       if (seq !== this.runSeq) return;
-      if (this.state.status === 'loading' || this.state.status === 'running') {
+      if (this.state.status === 'initializing' || this.state.status === 'running') {
         this.state = {
           ...this.state,
           loadingStage: 'Loading 3D assets...',
@@ -421,7 +472,7 @@ export class WorldRuntimeManager {
     mgr.onProgress = (url, loaded, total) => {
       prevOnProgress?.(url, loaded, total);
       if (seq !== this.runSeq) return;
-      if (this.state.status === 'loading' || this.state.status === 'running') {
+      if (this.state.status === 'initializing' || this.state.status === 'running') {
         this.state = {
           ...this.state,
           loadingStage: `Loading assets (${loaded}/${total})`,
@@ -436,7 +487,7 @@ export class WorldRuntimeManager {
     mgr.onLoad = () => {
       prevOnLoad?.();
       if (seq !== this.runSeq) return;
-      if (this.state.status === 'running' || this.state.status === 'loading') {
+      if (this.state.status === 'running' || this.state.status === 'initializing') {
         this.state = {
           ...this.state,
           loadingStage: undefined,
@@ -492,9 +543,9 @@ export class WorldRuntimeManager {
   }
 
   private handleRuntimeError(entryFile: string | null, err: unknown): void {
-    void this.stop({ preserveError: true });
+    void this.teardownActiveExecution({ preserveError: true, suppressEmit: true });
     this.state = {
-      status: 'error',
+      status: 'failed',
       entryFile,
       errorMessage: err instanceof Error ? err.message : String(err),
     };

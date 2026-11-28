@@ -20,11 +20,10 @@ import {
   migrateAndNormalizeProject,
 } from './persistence/ProjectSchema';
 import { ProjectStorage } from './persistence/ProjectStorage';
-import { ExtensionsPanel } from './ui/ExtensionsPanel';
+import { CodeEditStudio, type StudioMode } from './ui/CodeEditStudio';
 import { ProjectModal } from './ui/ProjectModal';
 import { SettingsModal } from './ui/SettingsModal';
 import { TopBar } from './ui/TopBar';
-import { WorldWorkspacePanel } from './ui/WorldWorkspacePanel';
 import {
   WORLD_RUNTIME_OWNER_ID,
   WorldRuntimeManager,
@@ -57,8 +56,8 @@ export default function App() {
   const [objectCount, setObjectCount] = useState(0);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'dirty' | 'saving'>('saved');
 
-  const [worldOpen, setWorldOpen] = useState(false);
-  const [extensionsOpen, setExtensionsOpen] = useState(false);
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [studioMode, setStudioMode] = useState<StudioMode>('world');
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -73,7 +72,7 @@ export default function App() {
 
     const skipOwnerIds = em ? em.getActiveExtensionIds() : new Set<string>();
     const worldStatus = wr?.getState().status;
-    if (wr && (worldStatus === 'running' || worldStatus === 'loading')) {
+    if (wr && (worldStatus === 'running' || worldStatus === 'initializing')) {
       skipOwnerIds.add(WORLD_RUNTIME_OWNER_ID);
     }
 
@@ -91,7 +90,7 @@ export default function App() {
       return {
         id: conn.id,
         version: live.manifest.version,
-        enabled: live.status === 'active',
+        enabled: live.status === 'running' || live.status === 'initializing',
       };
     });
 
@@ -378,9 +377,6 @@ export default function App() {
   const handleRunWorld = async (wsOverride?: WorldWorkspaceData) => {
     const wr = worldRuntimeRef.current;
     if (!wr) return { ok: false, error: 'Viewport runtime is not ready.' };
-    if (wr.getState().status === 'loading') {
-      return { ok: false, error: 'World is already loading.' };
-    }
     const ws = wsOverride ?? currentProjectRef.current.workspace;
     const res = await wr.run(ws);
     setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
@@ -470,7 +466,8 @@ export default function App() {
 
   const handleDisconnectExtension = async (id: string) => {
     const em = extManagerRef.current;
-    if (em && em.getExtension(id)?.status === 'active') {
+    const extStatus = em?.getExtension(id)?.status;
+    if (em && (extStatus === 'running' || extStatus === 'initializing')) {
       await em.disable(id);
       await syncStoredExtension(id);
     }
@@ -527,7 +524,11 @@ export default function App() {
     await syncStoredExtension(id);
     const live = em.getExtension(id);
     if (live && currentProjectRef.current.extensionStates.some((e) => e.id === id)) {
-      upsertConnectedExtensionState(id, live.manifest.version, live.status === 'active');
+      upsertConnectedExtensionState(
+        id,
+        live.manifest.version,
+        live.status === 'running' || live.status === 'initializing',
+      );
     }
     setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
     scheduleAutosave();
@@ -555,7 +556,7 @@ export default function App() {
     manifest: ExtensionManifest,
     files: Record<string, ExtensionFile>,
     isNew: boolean,
-    options: { runAfter: boolean; saveVersion: boolean },
+    options: { runAfter: boolean; saveVersion: boolean; folders?: string[] },
   ): Promise<{ ok: boolean; error?: string }> => {
     const em = extManagerRef.current;
     if (!em) return { ok: false, error: 'Viewport runtime is not ready.' };
@@ -574,14 +575,17 @@ export default function App() {
         return { ok: false, error: `Extension "${cleanId}" already exists.` };
       }
       const now = Date.now();
+      const folders = options.folders ? options.folders.slice() : [];
       const pkg: StoredExtension = {
         manifest: normalizedManifest,
         files: structuredClone(files),
+        folders,
         versions: [
           {
             version: normalizedManifest.version,
             manifest: structuredClone(normalizedManifest),
             files: structuredClone(files),
+            folders: folders.slice(),
             savedAt: now,
           },
         ],
@@ -617,7 +621,11 @@ export default function App() {
       live &&
       (options.runAfter || currentProjectRef.current.extensionStates.some((e) => e.id === cleanId))
     ) {
-      upsertConnectedExtensionState(cleanId, live.manifest.version, live.status === 'active');
+      upsertConnectedExtensionState(
+        cleanId,
+        live.manifest.version,
+        live.status === 'running' || live.status === 'initializing',
+      );
     }
     setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);
     scheduleAutosave();
@@ -667,7 +675,7 @@ export default function App() {
       }
       if (em) {
         for (const ext of em.getExtensions()) {
-          if (ext.status === 'active') {
+          if (ext.status === 'running' || ext.status === 'initializing') {
             await em.disable(ext.manifest.id);
           }
           await syncStoredExtension(ext.manifest.id);
@@ -708,7 +716,7 @@ export default function App() {
         await wr.stop({ entryFile: null });
       }
       for (const ext of em.getExtensions()) {
-        if (ext.status === 'active') {
+        if (ext.status === 'running' || ext.status === 'initializing') {
           await em.disable(ext.manifest.id);
         }
       }
@@ -805,7 +813,7 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const activeExtensionCount = extensions.filter((e) => e.status === 'active').length;
+  const activeExtensionCount = extensions.filter((e) => e.status === 'running').length;
 
   return (
     <div
@@ -822,22 +830,24 @@ export default function App() {
         onOpenProjects={() => setProjectsOpen(true)}
         onResetCamera={() => viewportRef.current?.resetCamera()}
         onOpenSettings={() => setSettingsOpen(true)}
-        worldOpen={worldOpen}
+        studioOpen={studioOpen}
+        studioMode={studioMode}
         onToggleWorld={() => {
-          setWorldOpen((v) => {
-            const next = !v;
-            if (next) setExtensionsOpen(false);
-            return next;
-          });
+          if (studioOpen && studioMode === 'world') {
+            setStudioOpen(false);
+          } else {
+            setStudioMode('world');
+            setStudioOpen(true);
+          }
         }}
         worldRunning={worldRuntimeState.status === 'running'}
-        extensionsOpen={extensionsOpen}
         onToggleExtensions={() => {
-          setExtensionsOpen((v) => {
-            const next = !v;
-            if (next) setWorldOpen(false);
-            return next;
-          });
+          if (studioOpen && studioMode === 'extensions') {
+            setStudioOpen(false);
+          } else {
+            setStudioMode('extensions');
+            setStudioOpen(true);
+          }
         }}
         activeExtensionCount={activeExtensionCount}
       />
@@ -846,31 +856,31 @@ export default function App() {
         <main className="flex-1 relative min-w-0 min-h-0 bg-[#090b10]">
           <div ref={viewportMountRef} className="w-full h-full" />
 
-          {objectCount === 0 && !worldOpen && !extensionsOpen && (
+          {objectCount === 0 && !studioOpen && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
-              <div className="pointer-events-auto max-w-xs text-center space-y-2.5 bg-[#0f131c]/85 border border-white/[0.08] rounded-lg px-4 py-3.5">
+              <div className="pointer-events-auto max-w-xs text-center space-y-2.5 bg-[#0f131c]/92 border border-white/[0.08] rounded-sm px-4 py-3.5">
                 <p className="text-xs font-medium text-neutral-200">Empty 3D World</p>
                 <p className="text-xs text-neutral-400 leading-relaxed">
-                  Build with your own World Workspace files and scripts, or connect reusable Three.js extensions.
+                  Build with your own World Workspace files and scripts, or create reusable Three.js extensions.
                 </p>
                 <div className="flex items-center justify-center gap-2">
                   <button
                     type="button"
                     onClick={() => {
-                      setWorldOpen(true);
-                      setExtensionsOpen(false);
+                      setStudioMode('world');
+                      setStudioOpen(true);
                     }}
-                    className="min-h-[40px] sm:min-h-[32px] px-3.5 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white"
+                    className="min-h-[40px] sm:min-h-[34px] px-3.5 rounded-sm bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white"
                   >
                     Open World
                   </button>
                   <button
                     type="button"
                     onClick={() => {
-                      setExtensionsOpen(true);
-                      setWorldOpen(false);
+                      setStudioMode('extensions');
+                      setStudioOpen(true);
                     }}
-                    className="min-h-[40px] sm:min-h-[32px] px-3.5 rounded-md bg-[#1a202e] hover:bg-[#232b3d] border border-white/12 text-xs font-medium text-neutral-100"
+                    className="min-h-[40px] sm:min-h-[34px] px-3.5 rounded-sm bg-[#1a202e] hover:bg-[#232b3d] border border-white/12 text-xs font-medium text-neutral-100"
                   >
                     Extensions
                   </button>
@@ -880,13 +890,15 @@ export default function App() {
           )}
         </main>
 
-        <WorldWorkspacePanel
-          open={worldOpen}
-          onClose={() => setWorldOpen(false)}
+        <CodeEditStudio
+          open={studioOpen}
+          mode={studioMode}
+          onChangeMode={setStudioMode}
+          onClose={() => setStudioOpen(false)}
           workspace={currentProject.workspace}
           worldRuntime={worldRuntimeState}
           onUpdateWorkspace={handleUpdateWorkspace}
-          onRunWorld={() => handleRunWorld()}
+          onRunWorld={handleRunWorld}
           onStopWorld={handleStopWorld}
           connectedExtensions={currentProject.extensionStates}
           installedExtensions={extensions}
@@ -894,24 +906,13 @@ export default function App() {
           onToggleConnectedExtension={handleToggleConnectedExtension}
           onDisconnectExtension={handleDisconnectExtension}
           onSwitchConnectedVersion={handleSwitchVersion}
-          onOpenExtensionsLibrary={() => {
-            setWorldOpen(false);
-            setExtensionsOpen(true);
-          }}
-        />
-
-        <ExtensionsPanel
-          open={extensionsOpen}
-          onClose={() => setExtensionsOpen(false)}
-          extensions={extensions}
-          onActivate={handleActivateExtension}
-          onDisable={handleDisableExtension}
-          onReload={handleReloadExtension}
-          onRemove={handleRemoveExtension}
-          onSwitchVersion={handleSwitchVersion}
+          onActivateExtension={handleActivateExtension}
+          onDisableExtension={handleDisableExtension}
+          onReloadExtension={handleReloadExtension}
+          onRemoveExtension={handleRemoveExtension}
           onExportExtension={handleExportExtension}
           onSaveExtension={handleSaveExtension}
-          onImportFiles={handleImportExtensionFiles}
+          onImportExtensionFiles={handleImportExtensionFiles}
         />
       </div>
 

@@ -15,11 +15,31 @@ import {
   migrateAndNormalizeProject,
 } from '../persistence/ProjectSchema';
 import {
+  buildExtensionTree,
+  createExtensionFile,
+  createExtensionFolder,
+  deleteExtensionEntry,
+  listExtensionFolders,
+  moveExtensionEntry,
+  normalizeExtensionWorkspace,
+  renameExtensionEntry,
+} from '../extensions/extensionWorkspaceLogic';
+import {
+  createEmptyTabState,
+  getDirtyTabPaths,
+  migrateTabPaths,
+  openStudioTab,
+  parseDiagnosticErrorLocation,
+  removeTabPaths,
+  updateTabDraft,
+} from '../ui/studioTabsLogic';
+import {
   buildWorkspaceTree,
   createWorkspaceFile,
   createWorkspaceFolder,
   deleteWorkspaceEntry,
   getEntryCandidateFiles,
+  moveWorkspaceEntry,
   renameWorkspaceEntry,
   setWorkspaceEntryFile,
   updateWorkspaceFileContent,
@@ -29,8 +49,45 @@ import { compileWorldWorkspace, WorldRuntimeManager } from '../world/WorldRunner
 function createHeadlessViewportStub() {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 1000);
-  const renderer = {} as THREE.WebGLRenderer;
-  const controls = {} as NoveraViewport['controls'];
+
+  const domListeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+  const domElement = {
+    addEventListener(type: string, fn: EventListenerOrEventListenerObject) {
+      let set = domListeners.get(type);
+      if (!set) {
+        set = new Set();
+        domListeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: EventListenerOrEventListenerObject) {
+      domListeners.get(type)?.delete(fn);
+    },
+  };
+
+  let animationLoop: ((time: number) => void) | null = null;
+  const renderer = {
+    domElement,
+    setAnimationLoop(cb: ((time: number) => void) | null) {
+      animationLoop = cb;
+    },
+  } as unknown as THREE.WebGLRenderer;
+
+  const controlsListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+  const controls = {
+    addEventListener(type: string, fn: (...args: unknown[]) => void) {
+      let set = controlsListeners.get(type);
+      if (!set) {
+        set = new Set();
+        controlsListeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: (...args: unknown[]) => void) {
+      controlsListeners.get(type)?.delete(fn);
+    },
+  } as unknown as NoveraViewport['controls'];
+
   let activeTaggingExtensionId: string | null = null;
 
   scene.addEventListener('childadded', (event) => {
@@ -81,15 +138,34 @@ function createHeadlessViewportStub() {
           entry.onError(err);
         }
       }
+      if (animationLoop) {
+        animationLoop(elapsed * 1000);
+      }
     },
     getUpdateCount() {
       return updates.size;
+    },
+    getDomListenerCount() {
+      let count = 0;
+      for (const set of domListeners.values()) count += set.size;
+      return count;
+    },
+    getControlsListenerCount() {
+      let count = 0;
+      for (const set of controlsListeners.values()) count += set.size;
+      return count;
+    },
+    hasAnimationLoop() {
+      return animationLoop !== null;
     },
   };
 
   return stub as unknown as NoveraViewport & {
     tick: (dt?: number, elapsed?: number) => void;
     getUpdateCount: () => number;
+    getDomListenerCount: () => number;
+    getControlsListenerCount: () => number;
+    hasAnimationLoop: () => boolean;
   };
 }
 
@@ -227,10 +303,10 @@ test('ExtensionManager isolates runtime errors, separates scene objects from lif
   assert.equal(viewport.scene.children[0].userData.__noveraExtensionId, 'ext.box');
   assert.equal(viewport.getUpdateCount(), 1);
 
-  // Disabling stops update loop without deleting scene objects unless onDispose does
+  // Disabling stops update loops AND cleans up extension-owned scene objects
   await manager.disable('ext.box');
   assert.equal(viewport.getUpdateCount(), 0);
-  assert.equal(viewport.scene.children.length, 1);
+  assert.equal(viewport.scene.children.length, 0);
 
   // Save v1.1.0 and switch back to v1.0.0
   const v2Files = structuredClone(goodPkg.files);
@@ -252,6 +328,7 @@ test('ExtensionManager isolates runtime errors, separates scene objects from lif
 
   await manager.switchVersion('ext.box', '1.0.0');
   assert.equal(manager.getExtension('ext.box')?.manifest.version, '1.0.0');
+  assert.equal(viewport.scene.children.filter((c) => c.name === 'PersistBox').length, 1);
 
   // Install a broken extension that throws during onUpdate — must isolate without breaking ext.box
   const badPkg: StoredExtension = {
@@ -284,9 +361,9 @@ test('ExtensionManager isolates runtime errors, separates scene objects from lif
   await manager.activate('ext.crash');
   viewport.tick(0.016, 0.016);
 
-  assert.equal(manager.getExtension('ext.crash')?.status, 'error');
+  assert.equal(manager.getExtension('ext.crash')?.status, 'failed');
   assert.match(manager.getExtension('ext.crash')?.errorMessage ?? '', /boom in frame/);
-  assert.equal(manager.getExtension('ext.box')?.status, 'active');
+  assert.equal(manager.getExtension('ext.box')?.status, 'running');
 });
 
 import {
@@ -1692,5 +1769,438 @@ test('WorldRunner syntax diagnostics include exact file, stage, dependency path,
   assert.match(res.error ?? '', /"helper\.js":2:/);
   assert.match(res.error ?? '', /imported by "main\.js"/);
 });
+
+test('Test A & B: World stop cleans up 1,000 objects, loops, timers, listeners, render targets, and sequential runs do not overlap', async () => {
+  const viewport = createHeadlessViewportStub();
+  const worldRuntime = new WorldRuntimeManager(viewport);
+
+  let ticksAfterStop = 0;
+  (globalThis as Record<string, unknown>).__noveraTestATick = () => {
+    ticksAfterStop++;
+  };
+
+  let wsA = createEmptyWorkspace();
+  const rA = createWorkspaceFile(wsA, 'main.js', {
+    content: `
+      export function activate({ THREE, scene, renderer, controls, onUpdate }) {
+        scene.background = new THREE.Color(0x112233);
+        scene.fog = new THREE.Fog(0x112233, 10, 100);
+        const geo = new THREE.BoxGeometry(1, 1, 1);
+        const mat = new THREE.MeshBasicMaterial({ color: 0x3b82f6 });
+        for (let i = 0; i < 1000; i++) {
+          const m = new THREE.Mesh(geo, mat);
+          m.name = 'WorldA_' + i;
+          scene.add(m);
+        }
+        const mixer = new THREE.AnimationMixer(scene.children[0]);
+        const clip = new THREE.AnimationClip('spin', 1, [
+          new THREE.NumberKeyframeTrack('.rotation[y]', [0, 1], [0, Math.PI]),
+        ]);
+        mixer.clipAction(clip).play();
+        const rt = new THREE.WebGLRenderTarget(32, 32);
+
+        const onDom = () => {};
+        renderer.domElement.addEventListener('pointerdown', onDom);
+        controls.addEventListener('change', onDom);
+        renderer.setAnimationLoop(() => {
+          globalThis.__noveraTestATick();
+        });
+
+        setInterval(() => {
+          globalThis.__noveraTestATick();
+        }, 15);
+        setTimeout(() => {
+          globalThis.__noveraTestATick();
+        }, 25);
+
+        onUpdate((dt) => {
+          mixer.update(dt);
+          globalThis.__noveraTestATick();
+          void rt.width;
+        });
+      }
+    `,
+  });
+  assert.equal(rA.ok, true);
+  if (!rA.ok) return;
+  wsA = setWorkspaceEntryFile(rA.workspace, 'main.js');
+
+  const resA = await worldRuntime.run(wsA);
+  assert.equal(resA.ok, true, resA.error);
+  assert.equal(viewport.scene.children.length, 1000);
+  assert.equal(viewport.getUpdateCount(), 1);
+  assert.equal(viewport.getDomListenerCount(), 1);
+  assert.equal(viewport.getControlsListenerCount(), 1);
+  assert.equal(viewport.hasAnimationLoop(), true);
+
+  await worldRuntime.stop();
+  ticksAfterStop = 0;
+  viewport.tick(0.016, 0.016);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  assert.equal(viewport.scene.children.length, 0);
+  assert.equal(viewport.getUpdateCount(), 0);
+  assert.equal(viewport.getDomListenerCount(), 0);
+  assert.equal(viewport.getControlsListenerCount(), 0);
+  assert.equal(viewport.hasAnimationLoop(), false);
+  assert.equal(viewport.scene.background, null);
+  assert.equal(viewport.scene.fog, null);
+  assert.equal(ticksAfterStop, 0);
+
+  // Test B: Run World B with 100 objects after World A stopped -> exact 100 objects, zero World A objects
+  let wsB = createEmptyWorkspace();
+  const rB = createWorkspaceFile(wsB, 'main.js', {
+    content: `
+      export function activate({ THREE, scene }) {
+        const g = new THREE.BoxGeometry(1, 1, 1);
+        const m = new THREE.MeshBasicMaterial();
+        for (let i = 0; i < 100; i++) {
+          const mesh = new THREE.Mesh(g, m);
+          mesh.name = 'WorldB_' + i;
+          scene.add(mesh);
+        }
+      }
+    `,
+  });
+  assert.equal(rB.ok, true);
+  if (!rB.ok) return;
+  wsB = setWorkspaceEntryFile(rB.workspace, 'main.js');
+
+  const resB = await worldRuntime.run(wsB);
+  assert.equal(resB.ok, true, resB.error);
+  assert.equal(viewport.scene.children.length, 100);
+  assert.equal(
+    viewport.scene.children.every((c) => c.name.startsWith('WorldB_')),
+    true,
+  );
+  await worldRuntime.stop();
+  delete (globalThis as Record<string, unknown>).__noveraTestATick;
+});
+
+test('Test C & D: 10 repeated Run->Stop cycles, rapid Run/Stop races, stop during async load, and failed init rollback', async () => {
+  const viewport = createHeadlessViewportStub();
+  const worldRuntime = new WorldRuntimeManager(viewport);
+
+  const observedStatuses: string[] = [];
+  worldRuntime.events.on('world:status', (s) => observedStatuses.push(s.status));
+
+  let ws = createEmptyWorkspace();
+  ws = (createWorkspaceFile(ws, 'main.js', {
+    content: `
+      export function activate({ THREE, scene, onUpdate }) {
+        for (let i = 0; i < 20; i++) {
+          scene.add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()));
+        }
+        onUpdate(() => {});
+      }
+    `,
+  }) as { ok: true; workspace: typeof ws }).workspace;
+  ws = setWorkspaceEntryFile(ws, 'main.js');
+
+  // Test C: 10 consecutive Run -> Stop cycles with zero leakage
+  for (let cycle = 0; cycle < 10; cycle++) {
+    const res = await worldRuntime.run(ws);
+    assert.equal(res.ok, true, res.error);
+    assert.equal(viewport.scene.children.length, 20);
+    assert.equal(viewport.getUpdateCount(), 1);
+    await worldRuntime.stop();
+    assert.equal(viewport.scene.children.length, 0);
+    assert.equal(viewport.getUpdateCount(), 0);
+  }
+  assert.equal(observedStatuses.includes('initializing'), true);
+  assert.equal(observedStatuses.includes('running'), true);
+  assert.equal(observedStatuses.includes('stopping'), true);
+  assert.equal(observedStatuses.includes('idle'), true);
+
+  // Test D1: Stop immediately while slow async activate is in-flight
+  let asyncWs = createEmptyWorkspace();
+  asyncWs = (createWorkspaceFile(asyncWs, 'main.js', {
+    content: `
+      export async function activate({ THREE, scene, onUpdate }) {
+        scene.add(new THREE.Mesh(new THREE.BoxGeometry()));
+        await new Promise((r) => setTimeout(r, 40));
+        const late = new THREE.Mesh(new THREE.BoxGeometry());
+        late.name = 'LateZombieMesh';
+        scene.add(late);
+        onUpdate(() => {});
+      }
+    `,
+  }) as { ok: true; workspace: typeof asyncWs }).workspace;
+  asyncWs = setWorkspaceEntryFile(asyncWs, 'main.js');
+
+  const slowRunPromise = worldRuntime.run(asyncWs);
+  await new Promise((r) => setTimeout(r, 10));
+  await worldRuntime.stop();
+  const slowRes = await slowRunPromise;
+  assert.equal(slowRes.ok, false);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(viewport.scene.children.length, 0);
+  assert.equal(viewport.getUpdateCount(), 0);
+  assert.equal(worldRuntime.getState().status, 'idle');
+
+  // Test D2: Stop -> Run immediately
+  const pStop = worldRuntime.stop();
+  const pRun = worldRuntime.run(ws);
+  await pStop;
+  const immediateRunRes = await pRun;
+  assert.equal(immediateRunRes.ok, true);
+  assert.equal(worldRuntime.getState().status, 'running');
+  assert.equal(viewport.scene.children.length, 20);
+
+  // Test D3: Failed init halfway through rolls back all objects and intervals/updates created before throw
+  let failWs = createEmptyWorkspace();
+  failWs = (createWorkspaceFile(failWs, 'main.js', {
+    content: `
+      export function activate({ THREE, scene, onUpdate }) {
+        scene.add(new THREE.Mesh(new THREE.BoxGeometry()));
+        onUpdate(() => {});
+        throw new Error('mid-init boom');
+      }
+    `,
+  }) as { ok: true; workspace: typeof failWs }).workspace;
+  failWs = setWorkspaceEntryFile(failWs, 'main.js');
+
+  const failRes = await worldRuntime.run(failWs);
+  assert.equal(failRes.ok, false);
+  assert.equal(worldRuntime.getState().status, 'failed');
+  assert.equal(viewport.scene.children.length, 0);
+  assert.equal(viewport.getUpdateCount(), 0);
+
+  // Recovery run after failure succeeds cleanly
+  const recoverRes = await worldRuntime.run(ws);
+  assert.equal(recoverRes.ok, true);
+  assert.equal(viewport.scene.children.length, 20);
+  await worldRuntime.stop();
+});
+
+test('Test E & F: Extension clean deactivate/re-activate/rollback and World+Extension shared runtime safety', async () => {
+  const viewport = createHeadlessViewportStub();
+  const extManager = new ExtensionManager(viewport);
+  const worldRuntime = new WorldRuntimeManager(viewport);
+
+  // Add a simulated core helper (e.g., viewport grid) that MUST survive both world & extension stops
+  const coreGrid = new THREE.Group();
+  coreGrid.name = 'CoreReferenceGrid';
+  coreGrid.userData.__noveraCoreHelper = true;
+  viewport.scene.add(coreGrid);
+
+  const makeExtPkg = (id: string, name: string, meshPrefix: string): StoredExtension => ({
+    manifest: {
+      id,
+      name,
+      version: '1.0.0',
+      author: 'Tester',
+      description: 'Test extension',
+      entry: 'index.js',
+    },
+    files: {
+      'index.js': {
+        path: 'index.js',
+        kind: 'js',
+        updatedAt: Date.now(),
+        content: `
+          export function activate({ THREE, scene, onUpdate }) {
+            for (let i = 0; i < 5; i++) {
+              const m = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+              m.name = '${meshPrefix}_' + i;
+              scene.add(m);
+            }
+            onUpdate(() => {});
+          }
+        `,
+      },
+    },
+    folders: ['helpers'],
+    versions: [],
+    enabled: false,
+    updatedAt: Date.now(),
+  });
+
+  extManager.installOrReplace(makeExtPkg('ext.alpha', 'Alpha', 'AlphaMesh'));
+  extManager.installOrReplace(makeExtPkg('ext.beta', 'Beta', 'BetaMesh'));
+
+  assert.equal((await extManager.activate('ext.alpha')).ok, true);
+  assert.equal((await extManager.activate('ext.beta')).ok, true);
+
+  let ws = createEmptyWorkspace();
+  ws = (createWorkspaceFile(ws, 'main.js', {
+    content: `
+      export function activate({ THREE, scene, onUpdate }) {
+        for (let i = 0; i < 3; i++) {
+          const m = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+          m.name = 'WorldMesh_' + i;
+          scene.add(m);
+        }
+        onUpdate(() => {});
+      }
+    `,
+  }) as { ok: true; workspace: typeof ws }).workspace;
+  ws = setWorkspaceEntryFile(ws, 'main.js');
+  assert.equal((await worldRuntime.run(ws)).ok, true);
+
+  // 1 core helper + 5 alpha + 5 beta + 3 world = 14 children, 3 updates
+  assert.equal(viewport.scene.children.length, 14);
+  assert.equal(viewport.getUpdateCount(), 3);
+
+  // Stopping World removes ONLY World meshes/updates, keeping CoreGrid + Alpha + Beta intact (Test F)
+  await worldRuntime.stop();
+  assert.equal(viewport.scene.getObjectByName('CoreReferenceGrid') !== undefined, true);
+  assert.equal(
+    viewport.scene.children.filter((c) => c.name.startsWith('WorldMesh_')).length,
+    0,
+  );
+  assert.equal(
+    viewport.scene.children.filter((c) => c.name.startsWith('AlphaMesh_')).length,
+    5,
+  );
+  assert.equal(
+    viewport.scene.children.filter((c) => c.name.startsWith('BetaMesh_')).length,
+    5,
+  );
+  assert.equal(viewport.getUpdateCount(), 2);
+
+  // Re-run World, then deactivate ext.alpha -> removes ONLY Alpha, keeps World + Beta + CoreGrid
+  assert.equal((await worldRuntime.run(ws)).ok, true);
+  await extManager.disable('ext.alpha');
+  assert.equal(extManager.getExtension('ext.alpha')?.status, 'disabled');
+  assert.equal(
+    viewport.scene.children.filter((c) => c.name.startsWith('AlphaMesh_')).length,
+    0,
+  );
+  assert.equal(
+    viewport.scene.children.filter((c) => c.name.startsWith('BetaMesh_')).length,
+    5,
+  );
+  assert.equal(
+    viewport.scene.children.filter((c) => c.name.startsWith('WorldMesh_')).length,
+    3,
+  );
+  assert.equal(viewport.getUpdateCount(), 2);
+
+  // Re-activate ext.alpha repeatedly (single clean instance)
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await extManager.activate('ext.alpha')).ok, true);
+    assert.equal(
+      viewport.scene.children.filter((c) => c.name.startsWith('AlphaMesh_')).length,
+      5,
+    );
+    await extManager.disable('ext.alpha');
+    assert.equal(
+      viewport.scene.children.filter((c) => c.name.startsWith('AlphaMesh_')).length,
+      0,
+    );
+  }
+
+  // Extension that throws halfway through activate must leave 0 leaked objects or updates
+  extManager.installOrReplace({
+    manifest: {
+      id: 'ext.half-fail',
+      name: 'Half Fail',
+      version: '1.0.0',
+      author: 'Tester',
+      description: 'Throws mid-activate',
+      entry: 'index.js',
+    },
+    files: {
+      'index.js': {
+        path: 'index.js',
+        kind: 'js',
+        updatedAt: Date.now(),
+        content: `
+          export function activate({ THREE, scene, onUpdate }) {
+            const leaked = new THREE.Mesh(new THREE.BoxGeometry());
+            leaked.name = 'ShouldNeverLeak';
+            scene.add(leaked);
+            onUpdate(() => {});
+            throw new Error('ext failed mid-init');
+          }
+        `,
+      },
+    },
+    versions: [],
+    enabled: false,
+    updatedAt: Date.now(),
+  });
+  const halfRes = await extManager.activate('ext.half-fail');
+  assert.equal(halfRes.ok, false);
+  assert.equal(extManager.getExtension('ext.half-fail')?.status, 'failed');
+  assert.equal(viewport.scene.getObjectByName('ShouldNeverLeak'), undefined);
+  assert.equal(viewport.getUpdateCount(), 2); // still only World + Beta
+
+  await worldRuntime.stop();
+  await extManager.remove('ext.beta');
+  assert.equal(viewport.scene.children.length, 1);
+  assert.equal(viewport.scene.children[0].name, 'CoreReferenceGrid');
+});
+
+test('extensionWorkspaceLogic, moveWorkspaceEntry, and studioTabsLogic support multi-folder trees, moves, dirty drafts, and error jump parsing', () => {
+  // 1. Extension workspace folders + files + rename + move + delete
+  let extWs = normalizeExtensionWorkspace({}, [], 'index.js');
+  const fRes = createExtensionFolder(extWs, 'systems/weather');
+  assert.equal(fRes.ok, true);
+  if (!fRes.ok) return;
+  extWs = fRes.workspace;
+  assert.deepEqual(listExtensionFolders(extWs), ['systems', 'systems/weather']);
+
+  const fileRes = createExtensionFile(extWs, 'rain.js', { content: 'export const rain = 1;' });
+  assert.equal(fileRes.ok, true);
+  if (!fileRes.ok) return;
+  extWs = fileRes.workspace;
+
+  const moveRes = moveExtensionEntry(extWs, 'rain.js', 'systems/weather');
+  assert.equal(moveRes.ok, true);
+  if (!moveRes.ok) return;
+  extWs = moveRes.workspace;
+  assert.equal(moveRes.newPath, 'systems/weather/rain.js');
+  assert.ok(extWs.files['systems/weather/rain.js']);
+
+  const renFolder = renameExtensionEntry(extWs, 'systems/weather', 'systems/climate');
+  assert.equal(renFolder.ok, true);
+  if (!renFolder.ok) return;
+  extWs = renFolder.workspace;
+  assert.ok(extWs.files['systems/climate/rain.js']);
+
+  const tree = buildExtensionTree(extWs);
+  assert.equal(tree[0]?.name, 'systems');
+
+  extWs = deleteExtensionEntry(extWs, 'systems/climate');
+  assert.equal(extWs.files['systems/climate/rain.js'], undefined);
+
+  // 2. World moveWorkspaceEntry preserves entryFile tracking
+  let worldWs = createEmptyWorkspace();
+  worldWs = (createWorkspaceFolder(worldWs, 'districts/harbor') as { ok: true; workspace: typeof worldWs }).workspace;
+  worldWs = (createWorkspaceFile(worldWs, 'harbor-entry.js', {
+    content: '// entry',
+    autoSelectEntry: true,
+  }) as { ok: true; workspace: typeof worldWs }).workspace;
+  const worldMove = moveWorkspaceEntry(worldWs, 'harbor-entry.js', 'districts/harbor');
+  assert.equal(worldMove.ok, true);
+  if (!worldMove.ok) return;
+  assert.equal(worldMove.workspace.entryFile, 'districts/harbor/harbor-entry.js');
+
+  // 3. Studio tabs, dirty drafts, path migration, and diagnostic location parser
+  let tabs = createEmptyTabState();
+  tabs = openStudioTab(tabs, 'main.js');
+  tabs = openStudioTab(tabs, 'helpers/city.js');
+  assert.equal(tabs.activeTab, 'helpers/city.js');
+  tabs = updateTabDraft(tabs, 'helpers/city.js', 'modified()', 'original()');
+  assert.deepEqual(getDirtyTabPaths(tabs), ['helpers/city.js']);
+
+  tabs = migrateTabPaths(tabs, 'helpers', 'modules', true);
+  assert.equal(tabs.activeTab, 'modules/city.js');
+  assert.equal(tabs.drafts['modules/city.js'], 'modified()');
+
+  tabs = removeTabPaths(tabs, 'modules/city.js', false);
+  assert.equal(tabs.activeTab, 'main.js');
+
+  const loc = parseDiagnosticErrorLocation('[Parsing] "modules/city.js":42:9 Unexpected token');
+  assert.deepEqual(loc, {
+    stage: 'Parsing',
+    filePath: 'modules/city.js',
+    line: 42,
+    column: 9,
+  });
+});
+
 
 

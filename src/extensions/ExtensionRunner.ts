@@ -13,6 +13,7 @@ import {
   createWorldModuleSession,
   validateJsSyntax,
   validateWorldWorkspaceGraph,
+  type WorldModuleActivateOptions,
   type WorldModuleRunSession,
 } from '../world/WorldModuleLoader';
 import type {
@@ -24,7 +25,10 @@ import type {
 } from './ExtensionTypes';
 
 export interface CompiledExtensionModule {
-  activate: (ctx: NoveraRuntimeContext) => void | Promise<void>;
+  activate: (
+    ctx: NoveraRuntimeContext,
+    options?: WorldModuleActivateOptions,
+  ) => void | Promise<void>;
   deactivate?: () => void | Promise<void>;
   dispose?: () => void;
 }
@@ -283,8 +287,8 @@ export async function compileExtensionFilesAsync(
   return {
     ok: true,
     module: {
-      activate: async (ctx: NoveraRuntimeContext) => {
-        await ensureSession().activate(ctx);
+      activate: async (ctx: NoveraRuntimeContext, options?: WorldModuleActivateOptions) => {
+        await ensureSession().activate(ctx, options);
       },
       deactivate: async () => {
         await session?.deactivate();

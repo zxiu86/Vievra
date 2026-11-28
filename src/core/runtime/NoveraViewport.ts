@@ -46,10 +46,15 @@ export function disposeObject3DResources(root: THREE.Object3D): void {
       material?: THREE.Material | THREE.Material[];
       isInstancedMesh?: boolean;
       isBatchedMesh?: boolean;
+      isSkinnedMesh?: boolean;
+      skeleton?: { dispose?: () => void };
       dispose?: () => void;
     };
     if ((anyObj.isInstancedMesh || anyObj.isBatchedMesh) && typeof anyObj.dispose === 'function') {
       disposableNodes.push(anyObj as { dispose: () => void });
+    }
+    if (anyObj.isSkinnedMesh && anyObj.skeleton && typeof anyObj.skeleton.dispose === 'function') {
+      disposableNodes.push({ dispose: () => anyObj.skeleton?.dispose?.() });
     }
     if (anyObj.geometry && !anyObj.isBatchedMesh) {
       geometries.add(anyObj.geometry);
@@ -62,6 +67,21 @@ export function disposeObject3DResources(root: THREE.Object3D): void {
         for (const val of Object.values(record)) {
           if (val && typeof val === 'object' && 'isTexture' in val && (val as THREE.Texture).isTexture) {
             textures.add(val as THREE.Texture);
+          }
+        }
+        const uniforms = (m as unknown as { uniforms?: Record<string, { value?: unknown }> }).uniforms;
+        if (uniforms && typeof uniforms === 'object') {
+          for (const u of Object.values(uniforms)) {
+            const uv = u?.value;
+            if (uv && typeof uv === 'object' && 'isTexture' in uv && (uv as THREE.Texture).isTexture) {
+              textures.add(uv as THREE.Texture);
+            } else if (Array.isArray(uv)) {
+              for (const item of uv) {
+                if (item && typeof item === 'object' && 'isTexture' in item && (item as THREE.Texture).isTexture) {
+                  textures.add(item as THREE.Texture);
+                }
+              }
+            }
           }
         }
       }
@@ -431,6 +451,7 @@ export class NoveraViewport {
     this.shadowDirty = true;
     this.lastSyncedDrawCalls = -1;
     this.renderer.renderLists?.dispose?.();
+    this.spatialOptimizer.clearExclusions();
     this.spatialOptimizer.markDirty();
     this.spatialOptimizer.scheduleRebuild(0);
     this.requestRender();

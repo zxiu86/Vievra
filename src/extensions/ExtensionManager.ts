@@ -1,19 +1,22 @@
-import * as THREE from 'three';
 import { TypedEventEmitter } from '../core/events/TypedEventEmitter';
-import type { NoveraViewport } from '../core/runtime/NoveraViewport';
+import {
+  ExecutionScope,
+  type ExecutionViewportAdapter,
+} from '../core/runtime/ExecutionScope';
+import { disposeObject3DResources, type NoveraViewport } from '../core/runtime/NoveraViewport';
 import {
   compileExtensionFiles,
   compileExtensionFilesAsync,
   validateManifest,
   type CompiledExtensionModule,
 } from './ExtensionRunner';
+import { normalizeExtensionWorkspace } from './extensionWorkspaceLogic';
 import type {
   ExtensionFile,
   ExtensionManifest,
   ExtensionRecord,
   ExtensionStatus,
   ExtensionVersionSnapshot,
-  NoveraRuntimeContext,
   StoredExtension,
 } from './ExtensionTypes';
 
@@ -24,21 +27,19 @@ export interface ExtensionManagerEvents extends Record<string, unknown> {
 interface ManagedEntry {
   manifest: ExtensionManifest;
   files: Record<string, ExtensionFile>;
+  folders: string[];
   versions: ExtensionVersionSnapshot[];
   status: ExtensionStatus;
   errorMessage?: string;
   updatedAt: number;
   compiled?: CompiledExtensionModule;
-  disposers: Array<() => void>;
+  activeScope?: ExecutionScope;
+  opSeq: number;
 }
 
 /**
- * Manages extension lifecycle, files, versions, execution, and error isolation.
- *
- * Guarantee (§9):
- * Disabling or removing an extension stops its update loops and runs its `onDispose`
- * callbacks, without automatically destroying scene objects unless the extension's own
- * disposal code explicitly removes them.
+ * Manages extension lifecycle, multi-file & multi-folder workspaces, versions,
+ * strict ExecutionScope isolation, and deterministic Stop/Deactivate cleanup.
  */
 export class ExtensionManager {
   readonly events = new TypedEventEmitter<ExtensionManagerEvents>();
@@ -56,22 +57,40 @@ export class ExtensionManager {
       return { ok: false, error: check.errors.join('; ') };
     }
 
-    const id = pkg.manifest.id;
+    const id = pkg.manifest.id.trim();
     const prev = this.entries.get(id);
-    const mergedVersions = mergeVersions(prev?.versions ?? [], pkg.versions, pkg.manifest, pkg.files);
+    if (prev) {
+      prev.opSeq++;
+      this.teardownEntrySync(id, prev);
+    }
+
+    const norm = normalizeExtensionWorkspace(pkg.files, pkg.folders ?? [], pkg.manifest.entry);
+    const cleanManifest: ExtensionManifest = {
+      ...structuredClone(pkg.manifest),
+      id,
+      entry: norm.entry,
+    };
+    const mergedVersions = mergeVersions(
+      prev?.versions ?? [],
+      pkg.versions,
+      cleanManifest,
+      norm.files,
+      norm.folders,
+    );
 
     const entry: ManagedEntry = {
-      manifest: structuredClone(pkg.manifest),
-      files: structuredClone(pkg.files),
+      manifest: cleanManifest,
+      files: structuredClone(norm.files),
+      folders: norm.folders.slice(),
       versions: mergedVersions,
       status: 'installed',
       updatedAt: pkg.updatedAt || Date.now(),
-      disposers: [],
+      opSeq: (prev?.opSeq ?? 0) + 1,
     };
 
     const compiled = compileExtensionFiles(entry.manifest, entry.files);
     if (!compiled.ok) {
-      entry.status = 'error';
+      entry.status = 'failed';
       entry.errorMessage = compiled.error;
       this.entries.set(id, entry);
       this.emitChanged();
@@ -87,46 +106,67 @@ export class ExtensionManager {
   async activate(id: string): Promise<{ ok: boolean; error?: string }> {
     const entry = this.entries.get(id);
     if (!entry) return { ok: false, error: `Extension "${id}" not found.` };
-    if (entry.status === 'active') return { ok: true };
+    if (entry.status === 'running' && entry.activeScope && !entry.activeScope.isAborted()) {
+      return { ok: true };
+    }
+
+    const seq = ++entry.opSeq;
+    await this.teardownEntryAsync(id, entry);
+    if (seq !== entry.opSeq || this.entries.get(id) !== entry) {
+      return { ok: false, error: `Extension "${id}" activation superseded.` };
+    }
+
+    entry.status = 'initializing';
+    entry.errorMessage = undefined;
+    this.emitChanged();
 
     const compiled = await compileExtensionFilesAsync(entry.manifest, entry.files);
+    if (seq !== entry.opSeq || this.entries.get(id) !== entry) {
+      if (compiled.ok) compiled.module.dispose?.();
+      return { ok: false, error: `Extension "${id}" activation cancelled.` };
+    }
+
     if (!compiled.ok) {
-      entry.status = 'error';
+      entry.status = 'failed';
       entry.errorMessage = compiled.error;
       this.emitChanged();
       return { ok: false, error: compiled.error };
     }
-    entry.compiled = compiled.module;
 
     const filesMap: Record<string, string> = {};
     for (const [path, file] of Object.entries(entry.files)) {
       filesMap[path] = file.content;
     }
 
-    const ctx: NoveraRuntimeContext = {
-      THREE,
-      scene: this.viewport.scene,
-      camera: this.viewport.camera,
-      renderer: this.viewport.renderer,
-      controls: this.viewport.controls,
+    const scope = new ExecutionScope({
+      ownerId: id,
+      kind: 'extension',
+      viewport: this.viewport as unknown as ExecutionViewportAdapter,
       files: Object.freeze(filesMap),
-      onUpdate: (fn) => {
-        const unsub = this.viewport.registerUpdate(id, fn, (err) => {
-          this.handleRuntimeError(id, err);
-        });
-        entry.disposers.push(unsub);
-        return unsub;
+      onUpdateError: (err) => {
+        if (seq !== entry.opSeq || this.entries.get(id) !== entry) return;
+        this.handleRuntimeError(id, err);
       },
-      onDispose: (fn) => {
-        entry.disposers.push(fn);
-      },
-    };
+      disposeObjectResources: disposeObject3DResources,
+    });
+
+    entry.compiled = compiled.module;
+    entry.activeScope = scope;
 
     try {
       this.viewport.setActiveTaggingExtension(id);
-      await compiled.module.activate(ctx);
+      await compiled.module.activate(scope.ctx, {
+        isAborted: () => scope.isAborted() || seq !== entry.opSeq || this.entries.get(id) !== entry,
+        scopedGlobals: scope.scopedGlobals,
+      });
       this.viewport.setActiveTaggingExtension(null);
-      entry.status = 'active';
+
+      if (seq !== entry.opSeq || scope.isAborted() || this.entries.get(id) !== entry) {
+        this.teardownEntrySync(id, entry);
+        return { ok: false, error: `Extension "${id}" activation cancelled.` };
+      }
+
+      entry.status = 'running';
       entry.errorMessage = undefined;
       (this.viewport as { notifySceneUpdated?: () => void }).notifySceneUpdated?.();
       this.viewport.requestRender();
@@ -134,9 +174,13 @@ export class ExtensionManager {
       return { ok: true };
     } catch (err) {
       this.viewport.setActiveTaggingExtension(null);
-      this.runDisposers(id, entry);
+      if (seq !== entry.opSeq || scope.isAborted() || this.entries.get(id) !== entry) {
+        this.teardownEntrySync(id, entry);
+        return { ok: false, error: `Extension "${id}" activation cancelled.` };
+      }
+      this.teardownEntrySync(id, entry);
       const message = err instanceof Error ? err.message : String(err);
-      entry.status = 'error';
+      entry.status = 'failed';
       entry.errorMessage = message;
       this.emitChanged();
       return { ok: false, error: message };
@@ -146,17 +190,30 @@ export class ExtensionManager {
   async disable(id: string): Promise<boolean> {
     const entry = this.entries.get(id);
     if (!entry) return false;
-    if (entry.status === 'disabled') return true;
 
-    try {
-      await entry.compiled?.deactivate?.();
-    } catch (err) {
-      console.error(`[ExtensionManager] deactivate error for "${id}":`, err);
+    const seq = ++entry.opSeq;
+    entry.activeScope?.markAbort();
+
+    const hadRuntime =
+      entry.status === 'running' ||
+      entry.status === 'initializing' ||
+      entry.status === 'stopping' ||
+      Boolean(entry.activeScope);
+
+    if (hadRuntime) {
+      entry.status = 'stopping';
+      this.emitChanged();
     }
 
-    this.runDisposers(id, entry);
+    await this.teardownEntryAsync(id, entry);
+
+    if (seq !== entry.opSeq || this.entries.get(id) !== entry) {
+      return true;
+    }
+
     entry.status = 'disabled';
     entry.errorMessage = undefined;
+    (this.viewport as { notifyWorldStopped?: () => void }).notifyWorldStopped?.();
     this.viewport.requestRender();
     this.emitChanged();
     return true;
@@ -172,12 +229,12 @@ export class ExtensionManager {
   async remove(id: string): Promise<boolean> {
     const entry = this.entries.get(id);
     if (!entry) return false;
-    if (entry.status === 'active') {
-      await this.disable(id);
-    } else {
-      this.runDisposers(id, entry);
-    }
+    entry.opSeq++;
+    entry.activeScope?.markAbort();
+    await this.teardownEntryAsync(id, entry);
     this.entries.delete(id);
+    (this.viewport as { notifyWorldStopped?: () => void }).notifyWorldStopped?.();
+    this.viewport.requestRender();
     this.emitChanged();
     return true;
   }
@@ -186,50 +243,69 @@ export class ExtensionManager {
     id: string,
     manifest: ExtensionManifest,
     files: Record<string, ExtensionFile>,
-    options: { runAfter?: boolean; saveVersion?: boolean } = {},
+    options: { runAfter?: boolean; saveVersion?: boolean; folders?: string[] } = {},
   ): Promise<{ ok: boolean; error?: string }> {
     const entry = this.entries.get(id);
     if (!entry) return { ok: false, error: `Extension "${id}" not found.` };
 
-    const check = validateManifest(manifest);
+    const norm = normalizeExtensionWorkspace(
+      files,
+      options.folders ?? entry.folders,
+      manifest.entry,
+    );
+    const cleanManifest: ExtensionManifest = {
+      ...structuredClone(manifest),
+      entry: norm.entry,
+    };
+
+    const check = validateManifest(cleanManifest);
     if (!check.valid) {
-      entry.status = 'error';
+      await this.disable(id);
+      entry.status = 'failed';
       entry.errorMessage = check.errors.join('; ');
       this.emitChanged();
       return { ok: false, error: entry.errorMessage };
     }
 
-    const compiled = await compileExtensionFilesAsync(manifest, files);
+    const wasActive = entry.status === 'running' || entry.status === 'initializing';
+    const compiled = await compileExtensionFilesAsync(cleanManifest, norm.files);
     const now = Date.now();
-    entry.manifest = structuredClone(manifest);
-    entry.files = structuredClone(files);
+    entry.manifest = cleanManifest;
+    entry.files = structuredClone(norm.files);
+    entry.folders = norm.folders.slice();
     entry.updatedAt = now;
 
     if (options.saveVersion) {
-      entry.versions = upsertVersionSnapshot(entry.versions, manifest, files, now);
+      entry.versions = upsertVersionSnapshot(
+        entry.versions,
+        cleanManifest,
+        norm.files,
+        norm.folders,
+        now,
+      );
     }
 
     if (!compiled.ok) {
-      if (entry.status === 'active') {
+      if (wasActive) {
         await this.disable(id);
       }
-      entry.status = 'error';
+      entry.status = 'failed';
       entry.errorMessage = compiled.error;
       this.emitChanged();
       return { ok: false, error: compiled.error };
     }
 
-    const shouldRun = options.runAfter ?? entry.status === 'active';
+    const shouldRun = options.runAfter ?? wasActive;
     if (shouldRun) {
-      if (entry.status === 'active') {
-        await this.disable(id);
-      }
+      compiled.module.dispose?.();
+      await this.disable(id);
       return this.activate(id);
     }
 
+    entry.compiled?.dispose?.();
     entry.compiled = compiled.module;
     entry.errorMessage = undefined;
-    if (entry.status === 'error') {
+    if (entry.status === 'failed') {
       entry.status = 'disabled';
     }
     this.emitChanged();
@@ -242,12 +318,16 @@ export class ExtensionManager {
     const snap = entry.versions.find((v) => v.version === version);
     if (!snap) return { ok: false, error: `Version "${version}" not found.` };
 
-    const wasActive = entry.status === 'active';
+    const wasActive = entry.status === 'running' || entry.status === 'initializing';
     return this.updateManifestAndFiles(
       id,
       structuredClone(snap.manifest),
       structuredClone(snap.files),
-      { runAfter: wasActive, saveVersion: false },
+      {
+        runAfter: wasActive,
+        saveVersion: false,
+        folders: snap.folders ? snap.folders.slice() : [],
+      },
     );
   }
 
@@ -255,6 +335,7 @@ export class ExtensionManager {
     return Array.from(this.entries.values()).map((e) => ({
       manifest: { ...e.manifest },
       files: { ...e.files },
+      folders: e.folders.slice(),
       versions: e.versions.slice(),
       status: e.status,
       errorMessage: e.errorMessage,
@@ -268,6 +349,7 @@ export class ExtensionManager {
     return {
       manifest: { ...e.manifest },
       files: { ...e.files },
+      folders: e.folders.slice(),
       versions: e.versions.slice(),
       status: e.status,
       errorMessage: e.errorMessage,
@@ -281,8 +363,9 @@ export class ExtensionManager {
     return {
       manifest: structuredClone(e.manifest),
       files: structuredClone(e.files),
+      folders: e.folders.slice(),
       versions: structuredClone(e.versions),
-      enabled: e.status === 'active',
+      enabled: e.status === 'running' || e.status === 'initializing',
       updatedAt: e.updatedAt,
     };
   }
@@ -290,14 +373,15 @@ export class ExtensionManager {
   getActiveExtensionIds(): Set<string> {
     const set = new Set<string>();
     for (const [id, entry] of this.entries.entries()) {
-      if (entry.status === 'active') set.add(id);
+      if (entry.status === 'running' || entry.status === 'initializing') set.add(id);
     }
     return set;
   }
 
   clearAll(): void {
     for (const [id, entry] of this.entries.entries()) {
-      this.runDisposers(id, entry);
+      entry.opSeq++;
+      this.teardownEntrySync(id, entry);
     }
     this.entries.clear();
     this.emitChanged();
@@ -306,26 +390,75 @@ export class ExtensionManager {
   private handleRuntimeError(id: string, err: unknown): void {
     const entry = this.entries.get(id);
     if (!entry) return;
-    this.runDisposers(id, entry);
-    entry.status = 'error';
+    entry.opSeq++;
+    this.teardownEntrySync(id, entry);
+    entry.status = 'failed';
     entry.errorMessage = err instanceof Error ? err.message : String(err);
+    (this.viewport as { notifyWorldStopped?: () => void }).notifyWorldStopped?.();
+    this.viewport.requestRender();
     this.emitChanged();
   }
 
-  private runDisposers(id: string, entry: ManagedEntry): void {
-    this.viewport.removeUpdatesForExtension(id);
-    for (const fn of entry.disposers) {
+  private async teardownEntryAsync(id: string, entry: ManagedEntry): Promise<void> {
+    const scope = entry.activeScope;
+    const compiled = entry.compiled;
+    scope?.markAbort();
+    entry.activeScope = undefined;
+
+    if (compiled) {
       try {
-        fn();
+        await compiled.deactivate?.();
       } catch (err) {
-        console.error(`[ExtensionManager] dispose callback error for "${id}":`, err);
+        console.error(`[ExtensionManager] deactivate error for "${id}":`, err);
       }
     }
-    entry.disposers = [];
+
+    this.finishTeardown(id, scope, compiled);
+  }
+
+  private teardownEntrySync(id: string, entry: ManagedEntry): void {
+    const scope = entry.activeScope;
+    const compiled = entry.compiled;
+    scope?.markAbort();
+    entry.activeScope = undefined;
+
+    if (compiled) {
+      try {
+        void compiled.deactivate?.();
+      } catch {
+        // ignore
+      }
+    }
+
+    this.finishTeardown(id, scope, compiled);
+  }
+
+  private finishTeardown(
+    id: string,
+    scope: ExecutionScope | undefined,
+    compiled: CompiledExtensionModule | undefined,
+  ): void {
+    this.viewport.removeUpdatesForExtension(id);
+    if (scope) {
+      scope.dispose({ cleanupSceneObjects: true });
+    }
     try {
-      entry.compiled?.dispose?.();
+      compiled?.dispose?.();
     } catch (err) {
       console.error(`[ExtensionManager] session dispose error for "${id}":`, err);
+    }
+
+    // Safety sweep for any scene objects still tagged with this extension id
+    const toRemove = this.viewport.scene.children.filter(
+      (c) => !c.userData?.__noveraCoreHelper && c.userData?.__noveraExtensionId === id,
+    );
+    for (const obj of toRemove) {
+      this.viewport.scene.remove(obj);
+      disposeObject3DResources(obj);
+    }
+
+    if (this.viewport.getActiveTaggingExtension?.() === id) {
+      this.viewport.setActiveTaggingExtension(null);
     }
   }
 
@@ -338,6 +471,7 @@ function upsertVersionSnapshot(
   existing: ExtensionVersionSnapshot[],
   manifest: ExtensionManifest,
   files: Record<string, ExtensionFile>,
+  folders: string[],
   savedAt: number,
 ): ExtensionVersionSnapshot[] {
   const filtered = existing.filter((v) => v.version !== manifest.version);
@@ -345,6 +479,7 @@ function upsertVersionSnapshot(
     version: manifest.version,
     manifest: structuredClone(manifest),
     files: structuredClone(files),
+    folders: folders.slice(),
     savedAt,
   });
   return filtered.slice(0, 12);
@@ -355,6 +490,7 @@ function mergeVersions(
   incoming: ExtensionVersionSnapshot[],
   manifest: ExtensionManifest,
   files: Record<string, ExtensionFile>,
+  folders: string[],
 ): ExtensionVersionSnapshot[] {
   const map = new Map<string, ExtensionVersionSnapshot>();
   for (const v of prev) map.set(v.version, structuredClone(v));
@@ -364,6 +500,7 @@ function mergeVersions(
       version: manifest.version,
       manifest: structuredClone(manifest),
       files: structuredClone(files),
+      folders: folders.slice(),
       savedAt: Date.now(),
     });
   }

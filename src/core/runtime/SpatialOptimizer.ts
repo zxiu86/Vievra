@@ -232,6 +232,10 @@ export class SpatialOptimizer {
     this.dirty = true;
   }
 
+  clearExclusions(): void {
+    this.dynamicExcluded.clear();
+  }
+
   scheduleRebuild(delayMs = 45): void {
     if (this.disposed) return;
     this.dirty = true;

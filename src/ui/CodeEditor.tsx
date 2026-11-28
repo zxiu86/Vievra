@@ -14,19 +14,35 @@ interface CodeEditorProps {
   onChange: (next: string) => void;
   kind: ExtensionFileKind;
   fileName: string;
+  isDirty?: boolean;
+  compactMode?: boolean;
+  jumpToLine?: { line: number; token: number } | null;
   testId?: string;
 }
 
 const PADDING_TOP = 12;
 const PADDING_X = 12;
-const PADDING_BOTTOM = 36;
+const PADDING_BOTTOM = 40;
 const OVERSCAN_LINES = 14;
+
+const TOUCH_SYMBOLS: Array<{ label: string; insert: string; title: string }> = [
+  { label: 'Tab', insert: '  ', title: 'Insert 2 spaces' },
+  { label: '{ }', insert: '{}', title: 'Insert braces' },
+  { label: '( )', insert: '()', title: 'Insert parentheses' },
+  { label: '=>', insert: '=> ', title: 'Insert arrow function' },
+  { label: ';', insert: ';', title: 'Insert semicolon' },
+  { label: '.', insert: '.', title: 'Insert dot' },
+  { label: "' '", insert: "''", title: 'Insert quotes' },
+];
 
 export const CodeEditor = memo(function CodeEditor({
   value,
   onChange,
   kind,
   fileName,
+  isDirty = false,
+  compactMode = false,
+  jumpToLine = null,
   testId,
 }: CodeEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -35,6 +51,7 @@ export const CodeEditor = memo(function CodeEditor({
 
   const isComposingRef = useRef(false);
   const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const perFileScrollMemoryRef = useRef<Map<string, { top: number; left: number }>>(new Map());
 
   const [isMobileSize, setIsMobileSize] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false,
@@ -72,21 +89,29 @@ export const CodeEditor = memo(function CodeEditor({
     return () => ro.disconnect();
   }, []);
 
-  // Reset scroll & composition state only when switching files
+  // Save previous file scroll position and restore target file scroll when switching tabs
+  const prevFileNameRef = useRef<string>(fileName);
   useEffect(() => {
+    if (prevFileNameRef.current !== fileName) {
+      perFileScrollMemoryRef.current.set(prevFileNameRef.current, { ...scrollPosRef.current });
+      prevFileNameRef.current = fileName;
+    }
+
     isComposingRef.current = false;
     pendingSelectionRef.current = null;
+    const savedScroll = perFileScrollMemoryRef.current.get(fileName) ?? { top: 0, left: 0 };
+
     const el = textareaRef.current;
     if (el) {
-      el.scrollTop = 0;
-      el.scrollLeft = 0;
       if (el.value !== value) {
         el.value = value;
       }
+      el.scrollTop = savedScroll.top;
+      el.scrollLeft = savedScroll.left;
     }
-    scrollPosRef.current = { top: 0, left: 0 };
+    scrollPosRef.current = savedScroll;
     setDisplayValue(value);
-    setScrollTop(0);
+    setScrollTop(savedScroll.top);
     setCursor({ line: 1, col: 1 });
   }, [fileName]);
 
@@ -180,7 +205,6 @@ export const CodeEditor = memo(function CodeEditor({
     scrollPosRef.current = { top, left };
     syncOverlayTransform(top, left, offsetYRef.current);
 
-    // Only trigger React virtualization re-slice when approaching the overscan edge
     const firstVisible = Math.floor(top / lineHeight);
     const lastVisible = Math.ceil((top + Math.max(lineHeight, el.clientHeight)) / lineHeight);
     const edgeMargin = 4;
@@ -193,29 +217,49 @@ export const CodeEditor = memo(function CodeEditor({
     }
   }, [lineHeight, virtualWindow.startLine, virtualWindow.endLine, lineIndex.lineCount, syncOverlayTransform]);
 
-  const updateCursorFromSelection = useCallback((textSource = activeText) => {
+  // Jump to diagnostic line when requested
+  useEffect(() => {
+    if (!jumpToLine || jumpToLine.line < 1) return;
     const el = textareaRef.current;
     if (!el) return;
-    const pos = el.selectionStart ?? 0;
-    const idx = textSource === activeText ? lineIndex : indexDocumentLines(textSource);
-    const nextCursor = getCursorLineCol(idx, pos);
-    setCursor((prev) =>
-      prev.line === nextCursor.line && prev.col === nextCursor.col ? prev : nextCursor,
-    );
-  }, [activeText, lineIndex]);
+    const targetIdx = Math.min(Math.max(0, jumpToLine.line - 1), lineIndex.lineCount - 1);
+    const offset = lineIndex.starts[targetIdx] ?? 0;
+    const targetScrollTop = Math.max(0, targetIdx * lineHeight - Math.floor(el.clientHeight / 3));
+    el.focus();
+    el.setSelectionRange(offset, offset);
+    el.scrollTop = targetScrollTop;
+    scrollPosRef.current = { top: targetScrollTop, left: 0 };
+    setScrollTop(targetScrollTop);
+    setCursor({ line: targetIdx + 1, col: 1 });
+    syncOverlayTransform(targetScrollTop, 0, offsetYRef.current);
+  }, [jumpToLine, lineIndex, lineHeight, syncOverlayTransform]);
 
-  const insertTextAtCursor = useCallback(
-    (snippet: string) => {
+  const updateCursorFromSelection = useCallback(
+    (textSource = activeText) => {
       const el = textareaRef.current;
       if (!el) return;
+      const pos = el.selectionStart ?? 0;
+      const idx = textSource === activeText ? lineIndex : indexDocumentLines(textSource);
+      const nextCursor = getCursorLineCol(idx, pos);
+      setCursor((prev) =>
+        prev.line === nextCursor.line && prev.col === nextCursor.col ? prev : nextCursor,
+      );
+    },
+    [activeText, lineIndex],
+  );
+
+  const insertTextAtCursor = useCallback(
+    (snippet: string, caretInsidePair = false) => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
       const current = el.value;
       const start = el.selectionStart ?? current.length;
       const end = el.selectionEnd ?? current.length;
       const next = current.slice(0, start) + snippet + current.slice(end);
-      const nextCaret = start + snippet.length;
+      const nextCaret = caretInsidePair ? start + Math.floor(snippet.length / 2) : start + snippet.length;
       pendingSelectionRef.current = { start: nextCaret, end: nextCaret };
       el.value = next;
-      el.focus();
       el.setSelectionRange(nextCaret, nextCaret);
       pendingSelectionRef.current = null;
       setDisplayValue(next);
@@ -226,30 +270,35 @@ export const CodeEditor = memo(function CodeEditor({
   );
 
   const gutterDigits = Math.max(2, String(lineIndex.lineCount).length);
-  const gutterWidth = Math.max(44, gutterDigits * 9 + 20);
+  const gutterWidth = Math.max(40, gutterDigits * 9 + 18);
 
   return (
     <div
       data-testid="code-editor-container"
       data-line-count={lineIndex.lineCount}
       data-rendered-lines={visibleLines.length}
-      className="flex-1 flex flex-col min-h-0 bg-[#090b10] border border-white/12 rounded-md overflow-hidden"
+      className="flex-1 flex flex-col min-h-0 bg-[#090b10] overflow-hidden"
     >
-      {/* Compact Editor Bar */}
-      <div className="h-9 px-2.5 bg-[#0f1219] border-b border-white/[0.07] flex items-center justify-between gap-2 shrink-0">
+      {/* Slim Editor Status Strip */}
+      <div
+        className={`${
+          compactMode ? 'h-8' : 'h-9'
+        } px-2.5 bg-[#0f131b] border-b border-white/[0.07] flex items-center justify-between gap-2 shrink-0`}
+      >
         <div className="flex items-center gap-2 min-w-0">
           <span className="text-[11px] font-mono-tabular text-neutral-200 truncate">
             {fileName}
+            {isDirty ? ' *' : ''}
           </span>
           <span className="text-[11px] font-mono-tabular text-neutral-500 shrink-0">
-            {lineIndex.lineCount} lines · Ln {cursor.line}, Col {cursor.col}
+            {lineIndex.lineCount}L · Ln {cursor.line}:{cursor.col}
           </span>
         </div>
         <button
           type="button"
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => insertTextAtCursor('  ')}
-          className="min-h-[28px] px-2 rounded bg-[#181d28] hover:bg-[#232a3a] border border-white/10 text-[11px] font-mono-tabular text-neutral-200 flex items-center gap-1 shrink-0"
+          className="min-h-[28px] px-2 rounded-sm bg-[#181d28] hover:bg-[#232a3a] border border-white/10 text-[11px] font-mono-tabular text-neutral-200 flex items-center gap-1 shrink-0"
           title="Insert 2-space indent"
         >
           <Indent className="w-3 h-3" />
@@ -268,21 +317,17 @@ export const CodeEditor = memo(function CodeEditor({
             fontSize: `${fontSize}px`,
             lineHeight: `${lineHeight}px`,
           }}
-          className="relative overflow-hidden select-none bg-[#0b0d13] border-r border-white/[0.06] shrink-0 font-mono-tabular"
+          className="relative overflow-hidden select-none bg-[#0b0e14] border-r border-white/[0.06] shrink-0 font-mono-tabular"
         >
           <div
             ref={gutterInnerRef}
-            className="absolute left-0 right-0 top-0 pr-2.5 pl-1.5 text-right will-change-transform"
+            className="absolute left-0 right-0 top-0 pr-2 pl-1 text-right will-change-transform"
           >
             {visibleLines.map((row) => (
               <div
                 key={row.lineNumber}
                 style={{ height: `${lineHeight}px`, lineHeight: `${lineHeight}px` }}
-                className={
-                  row.lineNumber === cursor.line
-                    ? 'text-neutral-200'
-                    : 'text-neutral-600'
-                }
+                className={row.lineNumber === cursor.line ? 'text-neutral-200' : 'text-neutral-600'}
               >
                 {row.lineNumber}
               </div>
@@ -405,6 +450,33 @@ export const CodeEditor = memo(function CodeEditor({
           />
         </div>
       </div>
+
+      {/* Touch Quick-Symbol Accessory Strip on mobile/small viewports (never steals textarea focus) */}
+      {isMobileSize && kind === 'js' && (
+        <div
+          data-testid="mobile-code-accessory"
+          className="h-10 px-2 bg-[#10141d] border-t border-white/[0.08] flex items-center gap-1.5 overflow-x-auto shrink-0"
+        >
+          {TOUCH_SYMBOLS.map((sym) => (
+            <button
+              key={sym.label}
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() =>
+                insertTextAtCursor(
+                  sym.insert,
+                  sym.insert === '{}' || sym.insert === '()' || sym.insert === "''",
+                )
+              }
+              title={sym.title}
+              className="min-h-[32px] px-2.5 rounded-sm bg-[#191f2c] active:bg-blue-600 border border-white/10 text-xs font-mono-tabular text-neutral-100 shrink-0"
+            >
+              {sym.label}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 });

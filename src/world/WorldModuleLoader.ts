@@ -51,6 +51,7 @@ export class WorldModuleError extends Error {
 
 interface RunBridgeEntry {
   ctx: NoveraRuntimeContext;
+  globals: Record<string, unknown>;
   addons: Record<string, Record<string, unknown>>;
   jsonModules: Record<string, unknown>;
   assets: Record<string, string>;
@@ -79,6 +80,21 @@ const RUNTIME_CONTEXT_KEYS = [
   'files',
   'onUpdate',
   'onDispose',
+] as const;
+
+const SCOPED_GLOBAL_KEYS = [
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+  'setTimeout',
+  'clearTimeout',
+  'setInterval',
+  'clearInterval',
+  'ResizeObserver',
+  'MutationObserver',
+  'IntersectionObserver',
+  'WebSocket',
+  'window',
+  'document',
 ] as const;
 
 const AsyncFunctionCtor = Object.getPrototypeOf(async function () {}).constructor as new (
@@ -435,9 +451,14 @@ export function validateWorldWorkspaceGraph(
   }
 }
 
+export interface WorldModuleActivateOptions {
+  isAborted?: () => boolean;
+  scopedGlobals?: Record<string, unknown>;
+}
+
 export interface WorldModuleRunSession {
   runId: string;
-  activate: (ctx: NoveraRuntimeContext) => Promise<void>;
+  activate: (ctx: NoveraRuntimeContext, options?: WorldModuleActivateOptions) => Promise<void>;
   deactivate: () => Promise<void>;
   dispose: () => void;
 }
@@ -533,6 +554,8 @@ export function createWorldModuleSession(
 
   const store = getRunBridgeStore();
 
+  let activeScopedGlobalKeys: string[] = [];
+
   const rewriteModuleCode = (
     filePath: string,
     source: string,
@@ -575,6 +598,10 @@ export function createWorldModuleSession(
     const injectKeys = RUNTIME_CONTEXT_KEYS.filter((k) => !scan.declaredTopLevelIds.has(k));
     if (injectKeys.length > 0) {
       preludeParts.push(`const { ${injectKeys.join(', ')} } = ${bridgeExpr}.ctx;`);
+    }
+    const injectGlobals = activeScopedGlobalKeys.filter((k) => !scan.declaredTopLevelIds.has(k));
+    if (injectGlobals.length > 0) {
+      preludeParts.push(`const { ${injectGlobals.join(', ')} } = ${bridgeExpr}.globals;`);
     }
     if (scan.dynamicImports.length > 0) {
       preludeParts.push(`const __noveraImport = ${bridgeExpr}.importFrom;`);
@@ -798,7 +825,7 @@ export function createWorldModuleSession(
 
   return {
     runId,
-    activate: async (ctx: NoveraRuntimeContext) => {
+    activate: async (ctx: NoveraRuntimeContext, options?: WorldModuleActivateOptions) => {
       const entryPath = workspace.entryFile;
       if (!entryPath) {
         throw new WorldModuleError({
@@ -807,9 +834,19 @@ export function createWorldModuleSession(
           message: 'No entry file selected for this world.',
         });
       }
+      if (disposed || options?.isAborted?.()) {
+        cleanup();
+        return;
+      }
+
+      const providedGlobals = options?.scopedGlobals ?? {};
+      activeScopedGlobalKeys = SCOPED_GLOBAL_KEYS.filter(
+        (k) => providedGlobals[k] !== undefined,
+      );
 
       const bridge: RunBridgeEntry = {
         ctx,
+        globals: providedGlobals,
         addons: Object.create(null),
         jsonModules: Object.create(null),
         assets: Object.create(null),
@@ -823,12 +860,12 @@ export function createWorldModuleSession(
           }
         },
         importFrom: async (fromFile: string, spec: string): Promise<Record<string, unknown>> => {
-          if (disposed) {
+          if (disposed || options?.isAborted?.()) {
             throw new WorldModuleError({
               stage: 'loading',
               filePath: spec,
               importedBy: fromFile,
-              message: 'World runtime was stopped while loading dynamic module.',
+              message: 'Execution was stopped while loading dynamic module.',
             });
           }
           if (spec === 'three') {
@@ -857,6 +894,14 @@ export function createWorldModuleSession(
                 new Set<string>(),
                 fromFile,
               );
+              if (disposed || options?.isAborted?.()) {
+                throw new WorldModuleError({
+                  stage: 'loading',
+                  filePath: target.path,
+                  importedBy: fromFile,
+                  message: 'Execution was stopped while loading dynamic module.',
+                });
+              }
               try {
                 return (await import(/* @vite-ignore */ targetUrl)) as Record<string, unknown>;
               } catch (err) {
@@ -882,6 +927,11 @@ export function createWorldModuleSession(
       store[runId] = bridge;
 
       const entryUrl = await linkFileSubgraph(entryPath, bridge, new Set<string>());
+      if (disposed || options?.isAborted?.()) {
+        cleanup();
+        return;
+      }
+
       const importPromise = (async () => {
         try {
           return (await import(/* @vite-ignore */ entryUrl)) as Record<string, unknown>;
@@ -901,6 +951,10 @@ export function createWorldModuleSession(
       dynamicPromiseCache.set(entryPath, importPromise);
 
       const mod = await importPromise;
+      if (disposed || options?.isAborted?.()) {
+        cleanup();
+        return;
+      }
       entryModuleNamespace = mod;
 
       const def = mod.default as
@@ -926,6 +980,7 @@ export function createWorldModuleSession(
           await def.activate(ctx);
         }
       } catch (err) {
+        if (options?.isAborted?.()) return;
         if (err instanceof WorldModuleError) throw err;
         const loc = extractLocationFromError(err, urlToFile);
         const rawMsg = err instanceof Error ? err.message : String(err);
