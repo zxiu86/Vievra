@@ -235,6 +235,7 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
   if (!open) return null;
 
   const isEditingFile = openedEntry !== null;
+  const isWorldLoading = busy || worldRuntime.status === 'loading';
   const fileCount = Object.values(workspace.entries).filter((e) => e.type === 'file').length;
 
   const asideClasses = isEditingFile
@@ -687,8 +688,12 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
                 <button
                   type="button"
                   data-testid="world-file-save-run-btn"
-                  disabled={!workspace.entryFile && !isJavaScriptEntryCandidate(openedEntry.path)}
+                  disabled={
+                    isWorldLoading ||
+                    (!workspace.entryFile && !isJavaScriptEntryCandidate(openedEntry.path))
+                  }
                   onClick={() => {
+                    if (isWorldLoading) return;
                     let nextWs = updateWorkspaceFileContent(
                       workspace,
                       openedEntry.path,
@@ -704,7 +709,13 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
                   className="flex-[1.5] min-h-[42px] md:min-h-[34px] px-3 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white flex items-center justify-center gap-1.5 disabled:opacity-45"
                 >
                   <Play className="w-4 h-4 md:w-3.5 md:h-3.5" />
-                  <span>{worldRuntime.status === 'running' ? 'Save & Reload World' : 'Save & Run World'}</span>
+                  <span>
+                    {isWorldLoading
+                      ? 'Loading...'
+                      : worldRuntime.status === 'running'
+                        ? 'Save & Reload World'
+                        : 'Save & Run World'}
+                  </span>
                 </button>
               </div>
             </>
@@ -824,15 +835,24 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
               <button
                 type="button"
                 data-testid="world-run-btn"
-                disabled={!workspace.entryFile || busy}
+                disabled={!workspace.entryFile || isWorldLoading}
                 onClick={async () => {
+                  if (isWorldLoading) return;
                   setBusy(true);
-                  await onRunWorld();
-                  setBusy(false);
+                  try {
+                    await onRunWorld();
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
                 className="min-h-[34px] md:min-h-[30px] px-2.5 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-xs font-semibold text-white flex items-center gap-1 shrink-0"
               >
-                {worldRuntime.status === 'running' ? (
+                {isWorldLoading ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Loading</span>
+                  </>
+                ) : worldRuntime.status === 'running' ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5" />
                     <span>Reload</span>
@@ -845,7 +865,7 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
                 )}
               </button>
 
-              {worldRuntime.status === 'running' && (
+              {(worldRuntime.status === 'running' || worldRuntime.status === 'loading') && (
                 <button
                   type="button"
                   data-testid="world-stop-btn"
@@ -858,6 +878,20 @@ export function WorldWorkspacePanel(props: WorldWorkspacePanelProps) {
                 </button>
               )}
             </div>
+
+            {worldRuntime.loadingStage && !worldRuntime.errorMessage && (
+              <div
+                data-testid="world-loading-status"
+                className="bg-blue-950/40 border border-blue-500/30 rounded px-2 py-1 text-[11px] font-mono-tabular text-blue-200 flex items-center justify-between gap-2"
+              >
+                <span className="truncate">{worldRuntime.loadingStage}</span>
+                {worldRuntime.currentAsset && (
+                  <span className="text-[10px] text-blue-300/80 truncate max-w-[140px]">
+                    {worldRuntime.currentAsset}
+                  </span>
+                )}
+              </div>
+            )}
 
             {worldRuntime.errorMessage && (
               <div

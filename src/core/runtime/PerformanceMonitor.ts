@@ -156,7 +156,7 @@ export class PerformanceMonitor {
   private writeIndex = 0;
   private sampleCount = 0;
 
-  private emaFrameMs = 16.67;
+  private emaFrameMs = 0;
   private emaCpuMs = 0;
   private emaRenderMs = 0;
   private spikeCount = 0;
@@ -213,6 +213,10 @@ export class PerformanceMonitor {
     }
   }
 
+  resetFrameClock(): void {
+    this.lastRenderStartMs = 0;
+  }
+
   recordFrame(params: {
     nowMs: number;
     cpuWorkMs: number;
@@ -237,13 +241,14 @@ export class PerformanceMonitor {
     let intervalMs: number | null = null;
     if (this.lastRenderStartMs > 0) {
       const delta = params.nowMs - this.lastRenderStartMs;
-      // Only treat deltas <= 250ms as active frame intervals (longer gaps indicate on-demand idle)
-      if (delta > 0 && delta <= 250 && params.continuous) {
+      const maxActiveDeltaMs = this.isSoftwareGl ? 3000 : 1000;
+      // Ignore extreme background/pause gaps, measure all real active frame intervals
+      if (delta > 0 && delta <= maxActiveDeltaMs && params.continuous) {
         intervalMs = delta;
         this.frameIntervals[this.writeIndex] = delta;
         this.writeIndex = (this.writeIndex + 1) % WINDOW_SIZE;
         if (this.sampleCount < WINDOW_SIZE) this.sampleCount++;
-        this.emaFrameMs = this.emaFrameMs * 0.88 + delta * 0.12;
+        this.emaFrameMs = this.emaFrameMs === 0 ? delta : this.emaFrameMs * 0.88 + delta * 0.12;
         if (delta > 50) {
           this.spikeCount++;
         }
@@ -251,8 +256,11 @@ export class PerformanceMonitor {
     }
     this.lastRenderStartMs = params.nowMs;
 
-    this.emaCpuMs = this.emaCpuMs * 0.85 + params.cpuWorkMs * 0.15;
-    this.emaRenderMs = this.emaRenderMs * 0.85 + params.renderSubmitMs * 0.15;
+    this.emaCpuMs = this.emaCpuMs === 0 ? params.cpuWorkMs : this.emaCpuMs * 0.85 + params.cpuWorkMs * 0.15;
+    this.emaRenderMs =
+      this.emaRenderMs === 0
+        ? params.renderSubmitMs
+        : this.emaRenderMs * 0.85 + params.renderSubmitMs * 0.15;
 
     this.drawCalls = params.drawCalls;
     this.triangles = params.triangles;

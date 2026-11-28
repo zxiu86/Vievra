@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import type { WorldWorkspaceData } from '../types';
 
 export interface DecodedBinaryPayload {
@@ -182,7 +183,10 @@ export class AssetResourceCache {
     });
   }
 
-  async prepareWorkspaceAssets(workspace: WorldWorkspaceData): Promise<{
+  async prepareWorkspaceAssets(
+    workspace: WorldWorkspaceData,
+    onProgress?: (loaded: number, total: number, currentPath: string) => void,
+  ): Promise<{
     filesMap: Record<string, string>;
     assetUrlMap: Record<string, string>;
     prepDurationMs: number;
@@ -196,6 +200,11 @@ export class AssetResourceCache {
 
     let hits = 0;
     let misses = 0;
+    const binaryEntries = Object.values(workspace.entries).filter(
+      (entry) => entry.type === 'file' && entry.encoding === 'dataUrl' && Boolean(entry.content),
+    );
+    const totalBinary = binaryEntries.length;
+    let completedBinary = 0;
     const decodeTasks: Array<Promise<void>> = [];
 
     for (const entry of Object.values(workspace.entries)) {
@@ -212,8 +221,10 @@ export class AssetResourceCache {
         const existing = this.cache.get(entry.path);
         if (existing && existing.signature === sig) {
           hits++;
+          completedBinary++;
           assetUrlMap[entry.path] = existing.url;
           filesMap[entry.path] = existing.url;
+          onProgress?.(completedBinary, totalBinary, entry.path);
           continue;
         }
 
@@ -224,6 +235,7 @@ export class AssetResourceCache {
 
         misses++;
         const dataUrl = entry.content;
+        const entryPath = entry.path;
         const task = (async () => {
           let payload: DecodedBinaryPayload | null = null;
           if (dataUrl.length >= WORKER_DECODE_THRESHOLD_CHARS) {
@@ -237,22 +249,34 @@ export class AssetResourceCache {
           let byteLength = dataUrl.length;
 
           if (payload && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-            const copy = new Uint8Array(payload.bytes.byteLength);
-            copy.set(payload.bytes);
-            const blob = new Blob([copy.buffer], { type: payload.mimeType });
+            let blobPart: ArrayBuffer;
+            if (
+              payload.bytes.byteOffset === 0 &&
+              payload.bytes.byteLength === payload.bytes.buffer.byteLength &&
+              payload.bytes.buffer instanceof ArrayBuffer
+            ) {
+              blobPart = payload.bytes.buffer;
+            } else {
+              const copy = new Uint8Array(payload.bytes.byteLength);
+              copy.set(payload.bytes);
+              blobPart = copy.buffer;
+            }
+            const blob = new Blob([blobPart], { type: payload.mimeType });
             finalUrl = URL.createObjectURL(blob);
             isBlobUrl = true;
             byteLength = payload.bytes.byteLength;
           }
 
-          this.cache.set(entry.path, {
+          this.cache.set(entryPath, {
             signature: sig,
             url: finalUrl,
             isBlobUrl,
             byteLength,
           });
-          assetUrlMap[entry.path] = finalUrl;
-          filesMap[entry.path] = finalUrl;
+          assetUrlMap[entryPath] = finalUrl;
+          filesMap[entryPath] = finalUrl;
+          completedBinary++;
+          onProgress?.(completedBinary, totalBinary, entryPath);
         })();
         decodeTasks.push(task);
       } else {
@@ -310,6 +334,7 @@ export class AssetResourceCache {
   }
 
   private revokeUrl(url: string): void {
+    THREE.Cache?.remove?.(url);
     if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
     try {
       URL.revokeObjectURL(url);

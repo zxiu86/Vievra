@@ -72,7 +72,8 @@ export default function App() {
     const base = currentProjectRef.current;
 
     const skipOwnerIds = em ? em.getActiveExtensionIds() : new Set<string>();
-    if (wr && wr.getState().status === 'running') {
+    const worldStatus = wr?.getState().status;
+    if (wr && (worldStatus === 'running' || worldStatus === 'loading')) {
       skipOwnerIds.add(WORLD_RUNTIME_OWNER_ID);
     }
 
@@ -377,6 +378,9 @@ export default function App() {
   const handleRunWorld = async (wsOverride?: WorldWorkspaceData) => {
     const wr = worldRuntimeRef.current;
     if (!wr) return { ok: false, error: 'Viewport runtime is not ready.' };
+    if (wr.getState().status === 'loading') {
+      return { ok: false, error: 'World is already loading.' };
+    }
     const ws = wsOverride ?? currentProjectRef.current.workspace;
     const res = await wr.run(ws);
     setObjectCount(viewportRef.current?.getUserObjectCount() ?? 0);

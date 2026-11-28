@@ -122,7 +122,8 @@ export class NoveraViewport {
   private lastFrameTimeMs = 0;
   private elapsedSeconds = 0;
 
-  private frameId = 0;
+  private rafId = 0;
+  private afterDrawTimerId = 0;
   private renderBusy = false;
   private renderDirty = false;
   private disposed = false;
@@ -136,13 +137,9 @@ export class NoveraViewport {
 
   private shadowDirty = true;
   private shadowUpdateCounter = 0;
-  private lastShadowSignature = '';
   private shaderPrepTimerId: number | null = null;
   private shaderPrepPending = false;
   private lastDomAttrSyncMs = 0;
-  private lastSceneScanMs = 0;
-  private cachedActiveObjects = 0;
-  private cachedGpuMemoryBytes = 0;
   private lastSyncedDrawCalls = -1;
   private lastSyncedTriangles = -1;
 
@@ -221,7 +218,9 @@ export class NoveraViewport {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(DEFAULT_VOID_BG);
 
-    this.spatialOptimizer = new SpatialOptimizer(this.scene, this.initScheduler);
+    this.spatialOptimizer = new SpatialOptimizer(this.scene, this.initScheduler, () => {
+      if (!this.disposed) this.requestRender();
+    });
 
     // Tag newly added direct children strictly for save/restore deduplication when an extension is activating
     this.onSceneChildAdded = (event) => {
@@ -274,8 +273,10 @@ export class NoveraViewport {
       if (this.disposed) return;
       this.isTabHidden = typeof document !== 'undefined' ? Boolean(document.hidden) : false;
       if (this.isTabHidden) {
-        cancelAnimationFrame(this.frameId);
-        clearTimeout(this.frameId);
+        cancelAnimationFrame(this.rafId);
+        this.rafId = 0;
+        clearTimeout(this.afterDrawTimerId);
+        this.afterDrawTimerId = 0;
         if (this.renderBusy) {
           this.renderBusy = false;
           if (this.updateListeners.size > 0) {
@@ -284,6 +285,7 @@ export class NoveraViewport {
         }
       } else {
         this.lastFrameTimeMs = performance.now();
+        this.perfMonitor.resetFrameClock();
         if (this.renderDirty || this.updateListeners.size > 0) {
           this.requestRender();
         }
@@ -354,6 +356,24 @@ export class NoveraViewport {
     this.activeTaggingExtensionId = extId;
   }
 
+  getActiveTaggingExtension(): string | null {
+    return this.activeTaggingExtensionId;
+  }
+
+  async compileShadersNonBlocking(): Promise<void> {
+    if (this.disposed || this.isSoftwareGl || this.isTabHidden) return;
+    const anyRenderer = this.renderer as THREE.WebGLRenderer & {
+      compileAsync?: (scene: THREE.Object3D, camera: THREE.Camera) => Promise<THREE.Object3D>;
+    };
+    if (typeof anyRenderer.compileAsync === 'function') {
+      try {
+        await anyRenderer.compileAsync(this.scene, this.camera);
+      } catch {
+        // Ignore compileAsync cancellation when scene mutates mid-compile
+      }
+    }
+  }
+
   cancelPendingInit(): void {
     this.initScheduler.cancelPending();
     if (this.shaderPrepTimerId !== null) {
@@ -367,7 +387,6 @@ export class NoveraViewport {
     if (this.disposed) return;
     this.worldMutationVersion++;
     this.shadowDirty = true;
-    this.lastShadowSignature = '';
     this.spatialOptimizer.scheduleRebuild(0);
     this.scheduleShaderPrep();
     this.requestRender();
@@ -377,10 +396,10 @@ export class NoveraViewport {
     if (this.disposed) return;
     this.worldMutationVersion++;
     this.shadowDirty = true;
-    this.lastShadowSignature = '';
+    this.lastSyncedDrawCalls = -1;
     this.renderer.renderLists?.dispose?.();
     this.spatialOptimizer.markDirty();
-    this.spatialOptimizer.scheduleRebuild(30);
+    this.spatialOptimizer.scheduleRebuild(0);
     this.requestRender();
   }
 
@@ -510,15 +529,14 @@ export class NoveraViewport {
     }
     this.scene.background = new THREE.Color(DEFAULT_VOID_BG);
     this.renderer.renderLists?.dispose?.();
-    THREE.Cache?.clear?.();
-    this.spatialOptimizer = new SpatialOptimizer(this.scene, this.initScheduler);
+    this.spatialOptimizer = new SpatialOptimizer(this.scene, this.initScheduler, () => {
+      if (!this.disposed) this.requestRender();
+    });
     this.worldMutationVersion++;
     this.cachedExportVersion = -1;
     this.cachedExportedObjects = [];
     this.shadowDirty = true;
-    this.lastShadowSignature = '';
-    this.cachedActiveObjects = 0;
-    this.cachedGpuMemoryBytes = 0;
+    this.lastSyncedDrawCalls = -1;
     this.resolutionController.reset();
     if (!this.isSoftwareGl) {
       this.renderer.setPixelRatio(this.resolutionController.getPixelRatio());
@@ -657,106 +675,10 @@ export class NoveraViewport {
       return;
     }
     this.renderBusy = true;
-    this.frameId = requestAnimationFrame(() => this.performFrame());
-  }
-
-  private computeShadowCasterSignature(): string {
-    let h1 = 2166136261;
-    let h2 = 0x9e3779b9;
-    let count = 0;
-
-    const stack: THREE.Object3D[] = [];
-    for (let i = this.scene.children.length - 1; i >= 0; i--) {
-      const c = this.scene.children[i];
-      if (!c.userData?.__noveraCoreHelper) stack.push(c);
-    }
-
-    while (stack.length > 0) {
-      const obj = stack.pop()!;
-      if (!obj.visible || obj.userData?.__noveraCoreHelper) continue;
-      const anyObj = obj as THREE.Object3D & { isLight?: boolean; isMesh?: boolean };
-      if ((anyObj.isLight || anyObj.isMesh) && obj.castShadow) {
-        count++;
-        const el = obj.matrixWorld.elements;
-        for (let i = 0; i < 16; i += 2) {
-          const q = Math.round(el[i] * 1000);
-          const r = Math.round(el[i + 1] * 1000);
-          h1 = Math.imul(h1 ^ q, 16777619) >>> 0;
-          h2 = Math.imul(h2 ^ r, 2246822519) >>> 0;
-        }
-      }
-      for (let i = obj.children.length - 1; i >= 0; i--) {
-        stack.push(obj.children[i]);
-      }
-    }
-
-    return `${count}:${h1.toString(36)}:${h2.toString(36)}`;
-  }
-
-  private estimateSceneResourceStats(): { activeObjects: number; gpuMemoryEstimateBytes: number } {
-    const geometries = new Set<THREE.BufferGeometry>();
-    const textures = new Set<THREE.Texture>();
-    let activeObjects = 0;
-
-    const stack: THREE.Object3D[] = [];
-    for (let i = this.scene.children.length - 1; i >= 0; i--) {
-      const c = this.scene.children[i];
-      if (!c.userData?.__noveraCoreHelper) stack.push(c);
-    }
-
-    while (stack.length > 0) {
-      const obj = stack.pop()!;
-      if (!obj.visible) continue;
-      if (!obj.userData?.__noveraCoreHelper) {
-        const anyObj = obj as THREE.Object3D & {
-          isMesh?: boolean;
-          isLight?: boolean;
-          isPoints?: boolean;
-          isLine?: boolean;
-          geometry?: THREE.BufferGeometry;
-          material?: THREE.Material | THREE.Material[];
-        };
-        if (anyObj.isMesh || anyObj.isLight || anyObj.isPoints || anyObj.isLine) {
-          activeObjects++;
-        }
-        if (anyObj.geometry) {
-          geometries.add(anyObj.geometry);
-        }
-        if (anyObj.material) {
-          const mats = Array.isArray(anyObj.material) ? anyObj.material : [anyObj.material];
-          for (const m of mats) {
-            const record = m as unknown as Record<string, unknown>;
-            for (const val of Object.values(record)) {
-              if (val && typeof val === 'object' && 'isTexture' in val && (val as THREE.Texture).isTexture) {
-                textures.add(val as THREE.Texture);
-              }
-            }
-          }
-        }
-      }
-      for (let i = obj.children.length - 1; i >= 0; i--) {
-        stack.push(obj.children[i]);
-      }
-    }
-
-    let bytes = 0;
-    for (const geo of geometries) {
-      for (const attr of Object.values(geo.attributes)) {
-        const arr = (attr as THREE.BufferAttribute)?.array as ArrayBufferView | undefined;
-        if (arr?.byteLength) bytes += arr.byteLength;
-      }
-      const idxArr = geo.index?.array as ArrayBufferView | undefined;
-      if (idxArr?.byteLength) bytes += idxArr.byteLength;
-    }
-    for (const tex of textures) {
-      const img = tex.image as { width?: number; height?: number } | undefined;
-      if (img?.width && img?.height) {
-        const mipFactor = tex.generateMipmaps ? 1.33 : 1;
-        bytes += Math.round(img.width * img.height * 4 * mipFactor);
-      }
-    }
-
-    return { activeObjects, gpuMemoryEstimateBytes: bytes };
+    this.rafId = requestAnimationFrame(() => {
+      this.rafId = 0;
+      this.performFrame();
+    });
   }
 
   private syncDomDiagnostics(): void {
@@ -799,8 +721,10 @@ export class NoveraViewport {
 
     const hasUpdates = this.cachedListeners.length > 0;
     if (hasUpdates) {
+      const prevTagging = this.activeTaggingExtensionId;
       for (let i = 0; i < this.cachedListeners.length; i++) {
         const listener = this.cachedListeners[i];
+        this.activeTaggingExtensionId = listener.extensionId;
         try {
           listener.fn(dt, this.elapsedSeconds);
         } catch (err) {
@@ -809,6 +733,7 @@ export class NoveraViewport {
           listener.onError(err);
         }
       }
+      this.activeTaggingExtensionId = prevTagging;
       if (this.updateListeners.size > 0) {
         this.renderDirty = true;
       }
@@ -819,31 +744,21 @@ export class NoveraViewport {
       this.renderDirty = true;
     }
 
-    // Shadow map caching:
-    // - On static scenes (no active onUpdate loops), skip shadow map re-render during camera orbit/pan/zoom.
-    // - On active animated scenes, also skip shadow updates if all shadow-casting lights/meshes are stationary.
+    // Shadow map caching without full-scene CPU traversals:
+    // Re-render shadow map only when scene structure changed or a watched dynamic shadow light/caster moved.
     let updateShadowsThisFrame = false;
     if (this.renderer.shadowMap.enabled) {
       if (this.shadowDirty) {
         updateShadowsThisFrame = true;
         this.shadowDirty = false;
-        this.scene.updateMatrixWorld();
-        this.lastShadowSignature = this.computeShadowCasterSignature();
       } else if (hasUpdates) {
         this.shadowUpdateCounter++;
-        const bottleneck = this.perfMonitor.getDiagnostics().bottleneck;
-        const shadowCadence = this.isSoftwareGl
-          ? 3
-          : this.isMobile || bottleneck === 'gpu-bound'
-            ? 2
-            : 1;
-        if (this.shadowUpdateCounter % shadowCadence === 0) {
-          this.scene.updateMatrixWorld();
-          const sig = this.computeShadowCasterSignature();
-          if (sig !== this.lastShadowSignature) {
-            updateShadowsThisFrame = true;
-            this.lastShadowSignature = sig;
-          }
+        const shadowCadence = this.isMobile ? 2 : 1;
+        if (
+          this.shadowUpdateCounter % shadowCadence === 0 &&
+          this.spatialOptimizer.hasWatchedShadowCastersChanged()
+        ) {
+          updateShadowsThisFrame = true;
         }
       }
       this.renderer.shadowMap.needsUpdate = updateShadowsThisFrame;
@@ -875,18 +790,6 @@ export class NoveraViewport {
       const renderEndMs = performance.now();
 
       const info = this.renderer.info;
-      const shouldScanScene =
-        renderEndMs - this.lastSceneScanMs >= 500 ||
-        info.render.calls !== this.lastSyncedDrawCalls ||
-        info.render.triangles !== this.lastSyncedTriangles;
-
-      if (shouldScanScene) {
-        this.lastSceneScanMs = renderEndMs;
-        const est = this.estimateSceneResourceStats();
-        this.cachedActiveObjects = est.activeObjects;
-        this.cachedGpuMemoryBytes = est.gpuMemoryEstimateBytes;
-      }
-
       const spatialStats = this.spatialOptimizer.getStats();
       const intervalMs = this.perfMonitor.recordFrame({
         nowMs: frameStartMs,
@@ -905,8 +808,8 @@ export class NoveraViewport {
         culledGroups: spatialStats.culledGroups,
         shadowMapSkipped: this.renderer.shadowMap.enabled && !updateShadowsThisFrame,
         continuous: hasUpdates || Boolean(controlsMoved && this.controls.enableDamping),
-        activeObjects: this.cachedActiveObjects,
-        gpuMemoryEstimateBytes: this.cachedGpuMemoryBytes,
+        activeObjects: spatialStats.activeObjects,
+        gpuMemoryEstimateBytes: spatialStats.gpuMemoryEstimateBytes,
         schedulerPendingTasks: this.initScheduler.getPendingCount(),
       });
 
@@ -945,22 +848,33 @@ export class NoveraViewport {
     if (typeof gl.fenceSync === 'function') {
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
+      const startMs = performance.now();
+      const maxWaitMs = 200;
       const poll = () => {
+        this.afterDrawTimerId = 0;
         if (this.disposed || this.isTabHidden) {
           if (sync) gl.deleteSync(sync);
           return;
         }
+        const elapsed = performance.now() - startMs;
         const state = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
-        if (state === gl.UNSIGNALED) {
-          this.frameId = window.setTimeout(poll, 5);
+        if (state === gl.UNSIGNALED && elapsed < maxWaitMs) {
+          this.afterDrawTimerId = window.setTimeout(poll, 12);
         } else {
           if (sync) gl.deleteSync(sync);
-          this.frameId = window.setTimeout(cb, 80);
+          const cooldownMs = elapsed > 40 ? 35 : 55;
+          this.afterDrawTimerId = window.setTimeout(() => {
+            this.afterDrawTimerId = 0;
+            cb();
+          }, cooldownMs);
         }
       };
-      this.frameId = window.setTimeout(poll, 5);
+      this.afterDrawTimerId = window.setTimeout(poll, 12);
     } else {
-      this.frameId = window.setTimeout(cb, 80);
+      this.afterDrawTimerId = window.setTimeout(() => {
+        this.afterDrawTimerId = 0;
+        cb();
+      }, 55);
     }
   }
 
@@ -978,8 +892,10 @@ export class NoveraViewport {
 
   dispose(): void {
     this.disposed = true;
-    cancelAnimationFrame(this.frameId);
-    clearTimeout(this.frameId);
+    cancelAnimationFrame(this.rafId);
+    this.rafId = 0;
+    clearTimeout(this.afterDrawTimerId);
+    this.afterDrawTimerId = 0;
     if (this.shaderPrepTimerId !== null) {
       window.clearTimeout(this.shaderPrepTimerId);
       this.shaderPrepTimerId = null;

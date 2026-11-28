@@ -2,24 +2,27 @@ import * as THREE from 'three';
 import { TypedEventEmitter } from '../core/events/TypedEventEmitter';
 import { AssetResourceCache } from '../core/runtime/AssetResourceCache';
 import { InitializationScheduler } from '../core/runtime/InitializationScheduler';
-import {
-  resolveRelativeModulePath,
-  transformJsModuleSource,
-} from '../core/runtime/moduleTransform';
-import { resolveThreeAddonModule } from '../core/runtime/threeAddons';
 import { disposeObject3DResources, type NoveraViewport } from '../core/runtime/NoveraViewport';
-import type { WorldWorkspaceData, WorldWorkspaceEntry } from '../core/types';
+import type { WorldWorkspaceData } from '../core/types';
 import type { NoveraRuntimeContext } from '../extensions/ExtensionTypes';
-import { getFileExtension, isJavaScriptEntryCandidate } from './workspaceLogic';
+import {
+  createWorldModuleSession,
+  validateWorldWorkspaceGraph,
+  type WorldModuleRunSession,
+} from './WorldModuleLoader';
 
 export const WORLD_RUNTIME_OWNER_ID = '__novera_world__';
 
-export type WorldRuntimeStatus = 'idle' | 'running' | 'error';
+export type WorldRuntimeStatus = 'idle' | 'loading' | 'running' | 'error';
 
 export interface WorldRuntimeState {
   status: WorldRuntimeStatus;
   entryFile: string | null;
   errorMessage?: string;
+  loadingStage?: string;
+  itemsLoaded?: number;
+  itemsTotal?: number;
+  currentAsset?: string;
 }
 
 export interface WorldRuntimeEvents extends Record<string, unknown> {
@@ -29,133 +32,60 @@ export interface WorldRuntimeEvents extends Record<string, unknown> {
 export interface CompiledWorldProgram {
   activate: (ctx: NoveraRuntimeContext) => void | Promise<void>;
   deactivate?: () => void | Promise<void>;
+  dispose?: () => void;
 }
 
-function buildCompiledWorkspaceProgram(
+function yieldToBrowserUi(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof MessageChannel !== 'undefined') {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => {
+        ch.port1.close();
+        ch.port2.close();
+        resolve();
+      };
+      ch.port2.postMessage(null);
+      return;
+    }
+    setTimeout(resolve, 0);
+  });
+}
+
+function buildCompiledProgramFromValidation(
   workspace: WorldWorkspaceData,
   assetUrlMap: Record<string, string>,
-  skipPreValidation = false,
+  preScanned?: Map<string, ReturnType<typeof import('../core/runtime/moduleTransform').scanEsModule>>,
 ): { ok: true; program: CompiledWorldProgram; entryFile: string } | { ok: false; error: string } {
-  const entryPath = workspace.entryFile;
-  if (!entryPath) {
-    return { ok: false, error: 'No entry file selected for this world.' };
-  }
-  const entry = workspace.entries[entryPath];
-  if (!entry || entry.type !== 'file') {
-    return { ok: false, error: `Entry file "${entryPath}" was not found in the world workspace.` };
-  }
-  const entrySource = entry.content ?? '';
-  if (!entrySource.trim()) {
-    return { ok: false, error: `Entry file "${entryPath}" is empty.` };
+  const valid = validateWorldWorkspaceGraph(workspace);
+  if (!valid.ok) {
+    return valid;
   }
 
-  const files = workspace.entries;
-  const moduleCache = new Map<string, Record<string, unknown>>();
-
-  const loadModule = (
-    filePath: string,
-    runtime: NoveraRuntimeContext,
-  ): Record<string, unknown> => {
-    if (moduleCache.has(filePath)) {
-      return moduleCache.get(filePath)!;
+  let session: WorldModuleRunSession | null = null;
+  const ensureSession = (): WorldModuleRunSession => {
+    if (!session) {
+      session = createWorldModuleSession(
+        workspace,
+        assetUrlMap,
+        preScanned ?? valid.scannedCache,
+      );
     }
-    const item: WorldWorkspaceEntry | undefined = files[filePath];
-    if (!item || item.type !== 'file') {
-      throw new Error(`Module "${filePath}" not found in world workspace.`);
-    }
-
-    const ext = getFileExtension(filePath);
-    if (item.encoding === 'dataUrl') {
-      const resolvedUrl = assetUrlMap[filePath] ?? item.content ?? '';
-      const assetMod = { default: resolvedUrl };
-      moduleCache.set(filePath, assetMod);
-      return assetMod;
-    }
-    if (ext === '.json') {
-      const parsed = JSON.parse(item.content ?? '{}') as Record<string, unknown>;
-      moduleCache.set(filePath, parsed);
-      return parsed;
-    }
-    if (!isJavaScriptEntryCandidate(filePath)) {
-      const textMod = { default: item.content ?? '' };
-      moduleCache.set(filePath, textMod);
-      return textMod;
-    }
-
-    const module = { exports: {} as Record<string, unknown> };
-    moduleCache.set(filePath, module.exports);
-
-    const localRequire = (spec: string): Record<string, unknown> => {
-      const addon = resolveThreeAddonModule(spec);
-      if (addon) return addon;
-      const resolved = resolveRelativeModulePath(filePath, spec);
-      if (files[resolved]?.type === 'file') return loadModule(resolved, runtime);
-      if (files[`${resolved}.js`]?.type === 'file') return loadModule(`${resolved}.js`, runtime);
-      if (files[`${resolved}.mjs`]?.type === 'file') return loadModule(`${resolved}.mjs`, runtime);
-      if (files[`${resolved}.json`]?.type === 'file') return loadModule(`${resolved}.json`, runtime);
-      throw new Error(`Cannot resolve "${spec}" from "${filePath}".`);
-    };
-
-    const wrapped = transformJsModuleSource(item.content ?? '');
-    const fn = new Function(
-      'module',
-      'exports',
-      'require',
-      '__require',
-      '__runtime',
-      wrapped,
-    ) as (
-      m: { exports: Record<string, unknown> },
-      e: Record<string, unknown>,
-      req: (s: string) => Record<string, unknown>,
-      lreq: (s: string) => Record<string, unknown>,
-      rt: NoveraRuntimeContext,
-    ) => void;
-
-    fn(module, module.exports, localRequire, localRequire, runtime);
-    return module.exports;
+    return session;
   };
-
-  if (!skipPreValidation) {
-    try {
-      for (const item of Object.values(files)) {
-        if (item.type === 'file' && isJavaScriptEntryCandidate(item.path) && item.encoding !== 'dataUrl') {
-          const checkBody = transformJsModuleSource(item.content ?? '');
-          new Function('module', 'exports', 'require', '__require', '__runtime', checkBody);
-        }
-      }
-    } catch (err) {
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
-  }
 
   return {
     ok: true,
-    entryFile: entryPath,
+    entryFile: valid.entryFile,
     program: {
       activate: async (ctx: NoveraRuntimeContext) => {
-        const exportsObj = loadModule(entryPath, ctx);
-        const def = exportsObj.default as
-          | ((c: NoveraRuntimeContext) => void | Promise<void>)
-          | { activate?: (c: NoveraRuntimeContext) => void | Promise<void> }
-          | undefined;
-
-        if (typeof exportsObj.activate === 'function') {
-          await (exportsObj.activate as (c: NoveraRuntimeContext) => void | Promise<void>)(ctx);
-        } else if (typeof def === 'function') {
-          await def(ctx);
-        } else if (def && typeof def.activate === 'function') {
-          await def.activate(ctx);
-        }
+        await ensureSession().activate(ctx);
       },
       deactivate: async () => {
-        const entryExports = moduleCache.get(entryPath);
-        if (entryExports && typeof entryExports.deactivate === 'function') {
-          await (entryExports.deactivate as () => void | Promise<void>)();
-        }
+        await session?.deactivate();
+      },
+      dispose: () => {
+        session?.dispose();
+        session = null;
       },
     },
   };
@@ -165,7 +95,7 @@ export function compileWorldWorkspace(
   workspace: WorldWorkspaceData,
   assetUrlMap: Record<string, string> = {},
 ): { ok: true; program: CompiledWorldProgram; entryFile: string } | { ok: false; error: string } {
-  return buildCompiledWorkspaceProgram(workspace, assetUrlMap, false);
+  return buildCompiledProgramFromValidation(workspace, assetUrlMap);
 }
 
 export async function compileWorldWorkspaceAsync(
@@ -173,51 +103,10 @@ export async function compileWorldWorkspaceAsync(
   assetUrlMap: Record<string, string> = {},
   scheduler?: InitializationScheduler,
 ): Promise<{ ok: true; program: CompiledWorldProgram; entryFile: string } | { ok: false; error: string }> {
-  const jsEntries = Object.values(workspace.entries).filter(
-    (item) =>
-      item.type === 'file' &&
-      isJavaScriptEntryCandidate(item.path) &&
-      item.encoding !== 'dataUrl',
-  );
-
-  let totalChars = 0;
-  for (let i = 0; i < jsEntries.length; i++) {
-    totalChars += jsEntries[i].content?.length ?? 0;
+  if (scheduler && Object.keys(workspace.entries).length > 24) {
+    await scheduler.schedule(() => false, { priority: 'high', label: 'world-compile-yield' });
   }
-
-  // Fast synchronous path for lightweight/typical workspaces (zero scheduler overhead)
-  if (!scheduler || (jsEntries.length <= 16 && totalChars <= 120_000)) {
-    return buildCompiledWorkspaceProgram(workspace, assetUrlMap, false);
-  }
-
-  let syntaxError: string | null = null;
-  const ok = await scheduler.processInBatches(
-    jsEntries,
-    (item) => {
-      if (syntaxError) return;
-      try {
-        const checkBody = transformJsModuleSource(item.content ?? '');
-        new Function('module', 'exports', 'require', '__require', '__runtime', checkBody);
-      } catch (err) {
-        syntaxError = err instanceof Error ? err.message : String(err);
-      }
-    },
-    {
-      fastThreshold: 16,
-      minBatchSize: 4,
-      priority: 'high',
-      label: 'world-script-compile',
-    },
-  );
-
-  if (!ok) {
-    return { ok: false, error: 'World compilation cancelled.' };
-  }
-  if (syntaxError) {
-    return { ok: false, error: syntaxError };
-  }
-
-  return buildCompiledWorkspaceProgram(workspace, assetUrlMap, true);
+  return buildCompiledProgramFromValidation(workspace, assetUrlMap);
 }
 
 export class WorldRuntimeManager {
@@ -228,6 +117,8 @@ export class WorldRuntimeManager {
   private compiled: CompiledWorldProgram | null = null;
   private disposers: Array<() => void> = [];
   private restoreUrlModifier: (() => void) | null = null;
+  private restoreLoadingHooks: (() => void) | null = null;
+  private activeChildTagger: ((event: { child: THREE.Object3D }) => void) | null = null;
 
   private assetCache = new AssetResourceCache();
   private initScheduler = new InitializationScheduler({ sliceBudgetMs: 6 });
@@ -252,15 +143,52 @@ export class WorldRuntimeManager {
     this.initScheduler.cancelPending();
     (this.viewport as { cancelPendingInit?: () => void }).cancelPendingInit?.();
 
-    await this.stop();
+    await this.stop({ suppressEmit: true });
     if (seq !== this.runSeq) {
       return { ok: false, error: 'World run superseded.' };
     }
 
-    const prep = await this.assetCache.prepareWorkspaceAssets(workspace);
+    this.state = {
+      status: 'loading',
+      entryFile: workspace.entryFile,
+      loadingStage: 'Preparing workspace assets...',
+      itemsLoaded: 0,
+      itemsTotal: 0,
+    };
+    this.emitState();
+
+    // Yield once so the loading indicator paints cleanly before heavy work begins
+    await yieldToBrowserUi();
     if (seq !== this.runSeq) {
       return { ok: false, error: 'World run superseded.' };
     }
+
+    const prep = await this.assetCache.prepareWorkspaceAssets(
+      workspace,
+      (loaded, total, currentPath) => {
+        if (seq !== this.runSeq || this.state.status !== 'loading') return;
+        this.state = {
+          ...this.state,
+          loadingStage: total > 0 ? `Preparing assets (${loaded}/${total})` : 'Preparing workspace...',
+          itemsLoaded: loaded,
+          itemsTotal: total,
+          currentAsset: currentPath,
+        };
+        this.emitState();
+      },
+    );
+    if (seq !== this.runSeq) {
+      return { ok: false, error: 'World run superseded.' };
+    }
+
+    this.state = {
+      status: 'loading',
+      entryFile: workspace.entryFile,
+      loadingStage: 'Linking modules...',
+      itemsLoaded: 0,
+      itemsTotal: 0,
+    };
+    this.emitState();
 
     const compiled = await compileWorldWorkspaceAsync(
       workspace,
@@ -283,6 +211,7 @@ export class WorldRuntimeManager {
 
     this.compiled = compiled.program;
     this.installAssetUrlModifier(prep.assetUrlMap);
+    this.installLoadingProgressHooks(seq);
 
     const ctx: NoveraRuntimeContext = {
       THREE,
@@ -303,29 +232,60 @@ export class WorldRuntimeManager {
       },
     };
 
+    // Keep world-ownership tagging active for both synchronous activate() AND deferred async loader callbacks
     const onChildAddedTag = (event: { child: THREE.Object3D }) => {
       if (event.child.userData?.__noveraCoreHelper) return;
+      const activeExt = (
+        this.viewport as { getActiveTaggingExtension?: () => string | null }
+      ).getActiveTaggingExtension?.();
+      if (activeExt && activeExt !== WORLD_RUNTIME_OWNER_ID) return;
       event.child.userData.__noveraWorldOwned = true;
+      event.child.userData.__noveraExtensionId = WORLD_RUNTIME_OWNER_ID;
     };
+    this.activeChildTagger = onChildAddedTag;
+    this.viewport.scene.addEventListener('childadded', onChildAddedTag);
 
     try {
-      this.viewport.scene.addEventListener('childadded', onChildAddedTag);
+      this.state = {
+        status: 'loading',
+        entryFile: compiled.entryFile,
+        loadingStage: 'Initializing world...',
+      };
+      this.emitState();
+
       this.viewport.setActiveTaggingExtension(WORLD_RUNTIME_OWNER_ID);
       await compiled.program.activate(ctx);
       this.viewport.setActiveTaggingExtension(null);
-      this.viewport.scene.removeEventListener('childadded', onChildAddedTag);
 
       if (seq !== this.runSeq) {
-        await this.stop();
+        await this.stop({ suppressEmit: true });
+        return { ok: false, error: 'World run superseded.' };
+      }
+
+      if (performance.now() - runStartMs > 12) {
+        await yieldToBrowserUi();
+        if (seq !== this.runSeq) {
+          await this.stop({ suppressEmit: true });
+          return { ok: false, error: 'World run superseded.' };
+        }
+      }
+
+      const vpAny = this.viewport as {
+        compileShadersNonBlocking?: () => Promise<void>;
+        notifySceneUpdated?: () => void;
+        recordStartupMetrics?: (m: { worldInitMs?: number; assetPrepMs?: number }) => void;
+      };
+
+      vpAny.notifySceneUpdated?.();
+      await vpAny.compileShadersNonBlocking?.();
+
+      if (seq !== this.runSeq) {
+        await this.stop({ suppressEmit: true });
         return { ok: false, error: 'World run superseded.' };
       }
 
       const worldInitMs = Math.round((performance.now() - runStartMs) * 100) / 100;
-      (
-        this.viewport as {
-          recordStartupMetrics?: (m: { worldInitMs?: number; assetPrepMs?: number }) => void;
-        }
-      ).recordStartupMetrics?.({
+      vpAny.recordStartupMetrics?.({
         worldInitMs,
         assetPrepMs: prep.prepDurationMs,
       });
@@ -335,13 +295,11 @@ export class WorldRuntimeManager {
         entryFile: compiled.entryFile,
         errorMessage: undefined,
       };
-      (this.viewport as { notifySceneUpdated?: () => void }).notifySceneUpdated?.();
       this.viewport.requestRender();
       this.emitState();
       return { ok: true };
     } catch (err) {
       this.viewport.setActiveTaggingExtension(null);
-      this.viewport.scene.removeEventListener('childadded', onChildAddedTag);
       await this.stop({ preserveError: true });
       const message = err instanceof Error ? err.message : String(err);
       this.state = {
@@ -354,18 +312,30 @@ export class WorldRuntimeManager {
     }
   }
 
-  async stop(options: { preserveError?: boolean; entryFile?: string | null } = {}): Promise<void> {
+  async stop(
+    options: { preserveError?: boolean; entryFile?: string | null; suppressEmit?: boolean } = {},
+  ): Promise<void> {
     this.initScheduler.cancelPending();
     (this.viewport as { cancelPendingInit?: () => void }).cancelPendingInit?.();
 
-    if (this.compiled?.deactivate) {
+    if (this.activeChildTagger) {
+      this.viewport.scene.removeEventListener('childadded', this.activeChildTagger);
+      this.activeChildTagger = null;
+    }
+
+    if (this.compiled) {
       try {
-        await this.compiled.deactivate();
+        await this.compiled.deactivate?.();
       } catch (err) {
         console.error('[WorldRuntime] deactivate error:', err);
       }
+      try {
+        this.compiled.dispose?.();
+      } catch (err) {
+        console.error('[WorldRuntime] module session dispose error:', err);
+      }
+      this.compiled = null;
     }
-    this.compiled = null;
 
     this.viewport.removeUpdatesForExtension(WORLD_RUNTIME_OWNER_ID);
     for (const fn of this.disposers) {
@@ -376,6 +346,11 @@ export class WorldRuntimeManager {
       }
     }
     this.disposers = [];
+
+    if (this.restoreLoadingHooks) {
+      this.restoreLoadingHooks();
+      this.restoreLoadingHooks = null;
+    }
 
     if (this.restoreUrlModifier) {
       this.restoreUrlModifier();
@@ -391,7 +366,7 @@ export class WorldRuntimeManager {
       disposeObject3DResources(obj);
     }
 
-    if (!options.preserveError) {
+    if (!options.preserveError && !options.suppressEmit) {
       this.state = {
         status: 'idle',
         entryFile: options.entryFile ?? this.state.entryFile,
@@ -408,6 +383,81 @@ export class WorldRuntimeManager {
     this.initScheduler.dispose();
     this.assetCache.dispose();
     void this.stop();
+  }
+
+  private installLoadingProgressHooks(seq: number): void {
+    if (this.restoreLoadingHooks) {
+      this.restoreLoadingHooks();
+      this.restoreLoadingHooks = null;
+    }
+
+    const mgr = THREE.DefaultLoadingManager;
+    const prevOnStart = mgr.onStart;
+    const prevOnProgress = mgr.onProgress;
+    const prevOnLoad = mgr.onLoad;
+    const prevOnError = mgr.onError;
+
+    const extractName = (url: string) => {
+      if (url.startsWith('blob:')) return 'asset';
+      const idx = url.lastIndexOf('/');
+      return idx >= 0 ? url.slice(idx + 1) : url;
+    };
+
+    mgr.onStart = (url, loaded, total) => {
+      prevOnStart?.(url, loaded, total);
+      if (seq !== this.runSeq) return;
+      if (this.state.status === 'loading' || this.state.status === 'running') {
+        this.state = {
+          ...this.state,
+          loadingStage: 'Loading 3D assets...',
+          itemsLoaded: loaded,
+          itemsTotal: total,
+          currentAsset: extractName(url),
+        };
+        this.emitState();
+      }
+    };
+
+    mgr.onProgress = (url, loaded, total) => {
+      prevOnProgress?.(url, loaded, total);
+      if (seq !== this.runSeq) return;
+      if (this.state.status === 'loading' || this.state.status === 'running') {
+        this.state = {
+          ...this.state,
+          loadingStage: `Loading assets (${loaded}/${total})`,
+          itemsLoaded: loaded,
+          itemsTotal: total,
+          currentAsset: extractName(url),
+        };
+        this.emitState();
+      }
+    };
+
+    mgr.onLoad = () => {
+      prevOnLoad?.();
+      if (seq !== this.runSeq) return;
+      if (this.state.status === 'running' || this.state.status === 'loading') {
+        this.state = {
+          ...this.state,
+          loadingStage: undefined,
+          itemsLoaded: undefined,
+          itemsTotal: undefined,
+          currentAsset: undefined,
+        };
+        this.emitState();
+      }
+    };
+
+    mgr.onError = (url) => {
+      prevOnError?.(url);
+    };
+
+    this.restoreLoadingHooks = () => {
+      mgr.onStart = prevOnStart;
+      mgr.onProgress = prevOnProgress;
+      mgr.onLoad = prevOnLoad;
+      mgr.onError = prevOnError;
+    };
   }
 
   private installAssetUrlModifier(assetUrlMap: Record<string, string>): void {

@@ -52,6 +52,9 @@ function createHeadlessViewportStub() {
     setActiveTaggingExtension(id: string | null) {
       activeTaggingExtensionId = id;
     },
+    getActiveTaggingExtension() {
+      return activeTaggingExtensionId;
+    },
     registerUpdate(
       extensionId: string,
       fn: (dt: number, elapsed: number) => void,
@@ -797,8 +800,9 @@ test('SpatialOptimizer rebuildIncremental preserves THREE.LOD children and perfo
   scheduler.dispose();
 });
 
-test('PerformanceMonitor tracks startup timings, activeObjects, and GPU memory estimates', () => {
+test('PerformanceMonitor starts at 0 FPS before frames arrive and tracks startup timings', () => {
   const mon = new PerformanceMonitor(false, false, 1);
+  assert.equal(mon.getDiagnostics().fps, 0);
   mon.setStartupMetrics({
     worldInitMs: 14.5,
     assetPrepMs: 3.2,
@@ -813,6 +817,209 @@ test('PerformanceMonitor tracks startup timings, activeObjects, and GPU memory e
   assert.equal(diag.gpuMemoryEstimateBytes, 2_097_152);
   assert.equal(diag.schedulerPendingTasks, 0);
 });
+
+test('SpatialOptimizer consolidates 1,200 static city meshes into minimal draw-call proxies', () => {
+  const scene = new THREE.Scene();
+  const blockGeos = [
+    new THREE.BoxGeometry(2, 6, 2),
+    new THREE.BoxGeometry(3, 12, 3),
+    new THREE.BoxGeometry(4, 20, 4),
+  ];
+  const blockMats = [
+    new THREE.MeshStandardMaterial({ color: 0x334155 }),
+    new THREE.MeshStandardMaterial({ color: 0x475569 }),
+  ];
+  for (let i = 0; i < 1200; i++) {
+    const m = new THREE.Mesh(blockGeos[i % blockGeos.length], blockMats[i % blockMats.length]);
+    const gx = (i % 40) - 20;
+    const gz = Math.floor(i / 40) - 15;
+    m.position.set(gx * 3, 2, gz * 3);
+    scene.add(m);
+  }
+  optRebuildVerify(scene);
+});
+
+function optRebuildVerify(scene: THREE.Scene) {
+  const opt = new SpatialOptimizer(scene);
+  opt.rebuild();
+  const stats = opt.getStats();
+  assert.equal(stats.batchedSourceMeshes, 1200);
+  assert.ok(
+    stats.instancedProxies + stats.batchedProxies <= 12,
+    `Expected <= 12 consolidated proxies, got ${stats.instancedProxies + stats.batchedProxies}`,
+  );
+  opt.dispose();
+}
+
+test('WorldRunner executes native ES module graphs: top-level side effects, spaces, multiline, re-exports, dynamic import, cycles, and cache invalidation', async () => {
+  const viewport = createHeadlessViewportStub();
+  const worldRuntime = new WorldRuntimeManager(viewport);
+
+  let ws = createEmptyWorkspace();
+  const add = (path: string, content: string) => {
+    const r = createWorkspaceFile(ws, path, { content });
+    assert.equal(r.ok, true, `Failed creating ${path}`);
+    if (r.ok) ws = r.workspace;
+  };
+
+  // Top-level execution without activate()
+  add(
+    'lights/sun light.js',
+    `
+    import * as THREE from 'three';
+    // Fake comment: import { nope } from './nope.js';
+    const fakeStr = "export default nothing;";
+    const sun = new THREE.DirectionalLight(0xffffff, 2);
+    sun.name = 'SunFromTopLevel';
+    scene.add(sun);
+    export const label = fakeStr.length > 0 ? 'sun-ready' : 'bad';
+  `,
+  );
+
+  // Re-export barrel
+  add(
+    'my district/barrel.js',
+    `
+    export {
+      makeTower,
+      default as districtDefault
+    } from './tower builder.js';
+    export * from './constants.js';
+  `,
+  );
+
+  add('my district/constants.js', `export const TOWER_SCALE = 3;`);
+
+  add(
+    'my district/tower builder.js',
+    `
+    import { Mesh, BoxGeometry, MeshBasicMaterial } from 'three';
+    export function makeTower(h) {
+      const m = new Mesh(new BoxGeometry(1, h, 1), new MeshBasicMaterial({ color: 0x00ff00 }));
+      m.name = 'BarrelTower';
+      return m;
+    }
+    export default 'DistrictOK';
+  `,
+  );
+
+  // Dynamic import target
+  add(
+    'env/sky dome.js',
+    `
+    export function attachSky(sc, THREEObj) {
+      const sky = new THREEObj.Mesh(new THREEObj.BoxGeometry(1, 1, 1));
+      sky.name = 'DynamicSky';
+      sc.add(sky);
+    }
+  `,
+  );
+
+  // Circular dependency pair with live bindings
+  add(
+    'cycle/a.js',
+    `
+    import { pingB } from './b.js';
+    export function pingA() { return 'A'; }
+    export const cycleResult = pingB();
+  `,
+  );
+  add(
+    'cycle/b.js',
+    `
+    import { pingA } from './a.js';
+    export function pingB() { return pingA() + '->B'; }
+  `,
+  );
+
+  add(
+    'main.js',
+    `
+    import './lights/sun light.js';
+    import {
+      makeTower,
+      districtDefault,
+      TOWER_SCALE
+    } from './my district/barrel.js';
+    import { cycleResult } from './cycle/a.js';
+
+    export async function activate({ THREE: ctxTHREE, scene }) {
+      if (districtDefault !== 'DistrictOK') throw new Error('Bad default re-export');
+      if (cycleResult !== 'A->B') throw new Error('Bad circular live binding: ' + cycleResult);
+      const t = makeTower(TOWER_SCALE);
+      if (!(t instanceof ctxTHREE.Mesh)) throw new Error('Duplicate THREE instance detected');
+      scene.add(t);
+      const envMod = await import('./env/sky dome.js');
+      envMod.attachSky(scene, ctxTHREE);
+    }
+  `,
+  );
+
+  ws = setWorkspaceEntryFile(ws, 'main.js');
+
+  const run1 = await worldRuntime.run(ws);
+  assert.equal(run1.ok, true, run1.error);
+  assert.equal(viewport.scene.children.some((c) => c.name === 'SunFromTopLevel'), true);
+  assert.equal(viewport.scene.children.some((c) => c.name === 'BarrelTower'), true);
+  assert.equal(viewport.scene.children.some((c) => c.name === 'DynamicSky'), true);
+
+  // Edit imported dependency without touching main.js and re-run -> fresh execution without stale cache
+  ws = updateWorkspaceFileContent(
+    ws,
+    'my district/constants.js',
+    `export const TOWER_SCALE = 9;`,
+  );
+  const run2 = await worldRuntime.run(ws);
+  assert.equal(run2.ok, true, run2.error);
+  const towers = viewport.scene.children.filter((c) => c.name === 'BarrelTower') as THREE.Mesh[];
+  assert.equal(towers.length, 1);
+  assert.equal((towers[0].geometry as THREE.BoxGeometry).parameters.height, 9);
+
+  await worldRuntime.stop();
+  assert.equal(viewport.scene.children.length, 0);
+});
+
+test('WorldRunner reports clear stage/file/line/parent errors and cancels superseded concurrent runs', async () => {
+  const viewport = createHeadlessViewportStub();
+  const worldRuntime = new WorldRuntimeManager(viewport);
+
+  let badWs = createEmptyWorkspace();
+  badWs = (createWorkspaceFile(badWs, 'main.js', {
+    content: `import './sub/helper.js';`,
+  }) as { ok: true; workspace: typeof badWs }).workspace;
+  badWs = (createWorkspaceFile(badWs, 'sub/helper.js', {
+    content: `// line 1\nimport './missing_dep.js';`,
+  }) as { ok: true; workspace: typeof badWs }).workspace;
+  badWs = setWorkspaceEntryFile(badWs, 'main.js');
+
+  const missingRes = await worldRuntime.run(badWs);
+  assert.equal(missingRes.ok, false);
+  assert.match(missingRes.error ?? '', /Resolving/i);
+  assert.match(missingRes.error ?? '', /missing_dep\.js/);
+  assert.match(missingRes.error ?? '', /sub\/helper\.js/);
+
+  // Concurrent Run guard: launching two runs back-to-back keeps ONLY the second world cleanly
+  let wsA = createEmptyWorkspace();
+  wsA = (createWorkspaceFile(wsA, 'main.js', {
+    content: `const m = new THREE.Mesh(new THREE.BoxGeometry()); m.name = 'WorldA'; scene.add(m);`,
+  }) as { ok: true; workspace: typeof wsA }).workspace;
+  wsA = setWorkspaceEntryFile(wsA, 'main.js');
+
+  let wsB = createEmptyWorkspace();
+  wsB = (createWorkspaceFile(wsB, 'main.js', {
+    content: `const m = new THREE.Mesh(new THREE.BoxGeometry()); m.name = 'WorldB'; scene.add(m);`,
+  }) as { ok: true; workspace: typeof wsB }).workspace;
+  wsB = setWorkspaceEntryFile(wsB, 'main.js');
+
+  const [resA, resB] = await Promise.all([worldRuntime.run(wsA), worldRuntime.run(wsB)]);
+  assert.equal(resA.ok, false);
+  assert.equal(resB.ok, true);
+  assert.equal(viewport.scene.children.some((c) => c.name === 'WorldA'), false);
+  assert.equal(viewport.scene.children.some((c) => c.name === 'WorldB'), true);
+
+  await worldRuntime.stop();
+});
+
 
 
 
