@@ -1770,9 +1770,13 @@ test('WorldRunner syntax diagnostics include exact file, stage, dependency path,
   assert.match(res.error ?? '', /imported by "main\.js"/);
 });
 
-test('Test A & B: World stop cleans up 1,000 objects, loops, timers, listeners, render targets, and sequential runs do not overlap', async () => {
+test('Test A & B: World stop cleans up 1,000 objects, loops, timers, listeners, render targets, and sequential runs do not overlap', async (t) => {
   const viewport = createHeadlessViewportStub();
   const worldRuntime = new WorldRuntimeManager(viewport);
+  t.after(async () => {
+    await worldRuntime.stop();
+    delete (globalThis as Record<string, unknown>).__noveraTestATick;
+  });
 
   let ticksAfterStop = 0;
   (globalThis as Record<string, unknown>).__noveraTestATick = () => {
@@ -1828,10 +1832,12 @@ test('Test A & B: World stop cleans up 1,000 objects, loops, timers, listeners, 
   const resA = await worldRuntime.run(wsA);
   assert.equal(resA.ok, true, resA.error);
   assert.equal(viewport.scene.children.length, 1000);
-  assert.equal(viewport.getUpdateCount(), 1);
+  // 1 from onUpdate + 1 from isolated renderer.setAnimationLoop
+  assert.equal(viewport.getUpdateCount(), 2);
   assert.equal(viewport.getDomListenerCount(), 1);
   assert.equal(viewport.getControlsListenerCount(), 1);
-  assert.equal(viewport.hasAnimationLoop(), true);
+  // Host renderer.setAnimationLoop remains untouched because ExecutionScope isolates user loops
+  assert.equal(viewport.hasAnimationLoop(), false);
 
   await worldRuntime.stop();
   ticksAfterStop = 0;

@@ -4,6 +4,7 @@ import {
   Download,
   FileCode2,
   FolderTree,
+  List,
   Maximize2,
   Minimize2,
   PanelLeft,
@@ -172,6 +173,7 @@ export function CodeEditStudio(props: CodeEditStudioProps) {
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
   );
   const [showConnectionsDrawer, setShowConnectionsDrawer] = useState(false);
+  const [showExtensionsList, setShowExtensionsList] = useState(false);
   const [showExtMeta, setShowExtMeta] = useState(false);
   const [dismissedError, setDismissedError] = useState<string | null>(null);
   const [jumpTarget, setJumpTarget] = useState<{ line: number; token: number } | null>(null);
@@ -232,6 +234,15 @@ export function CodeEditStudio(props: CodeEditStudioProps) {
       vv?.removeEventListener('scroll', update);
     };
   }, []);
+
+  // Ensure slide-over explorer drawer does not cover the code editor when entering mobile viewport
+  const prevIsMobileRef = useRef<boolean>(viewportMetrics.isMobile);
+  useEffect(() => {
+    if (viewportMetrics.isMobile && !prevIsMobileRef.current) {
+      setExplorerOpen(false);
+    }
+    prevIsMobileRef.current = viewportMetrics.isMobile;
+  }, [viewportMetrics.isMobile]);
 
   // Selected Extension ID for Extensions Mode
   const [selectedExtId, setSelectedExtId] = useState<string | null>(null);
@@ -353,7 +364,11 @@ export function CodeEditStudio(props: CodeEditStudioProps) {
     const key = `ext:__new__`;
     setCreatingNewExt(true);
     setSelectedExtId(null);
-    setShowExtMeta(true);
+    setShowExtMeta(false);
+    setShowExtensionsList(false);
+    if (viewportMetrics.isMobile) {
+      setExplorerOpen(false);
+    }
     setExtDraftMap((prev) => ({
       ...prev,
       [key]: {
@@ -997,18 +1012,18 @@ export function CodeEditStudio(props: CodeEditStudioProps) {
             <PanelLeft className="w-4 h-4" />
           </button>
 
-          <div className="flex items-center bg-[#090b10] border border-white/[0.08] rounded-sm p-0.5">
+          <div className="flex items-center bg-[#090b10] border border-white/[0.08] rounded-sm p-0.5 shrink-0">
             <button
               type="button"
               data-testid="studio-mode-world"
               onClick={() => onChangeMode('world')}
-              className={`min-h-[30px] md:min-h-[26px] px-2.5 rounded-sm text-xs font-medium flex items-center gap-1.5 transition-colors ${
+              className={`min-h-[30px] md:min-h-[26px] px-2 sm:px-2.5 rounded-sm text-xs font-medium flex items-center gap-1.5 transition-colors shrink-0 ${
                 mode === 'world'
                   ? 'bg-[#222a3a] text-white'
                   : 'text-neutral-400 hover:text-neutral-200'
               }`}
             >
-              <FolderTree className="w-3.5 h-3.5" />
+              <FolderTree className="w-3.5 h-3.5 shrink-0" />
               <span>World</span>
               {worldDirtyCount > 0 && <span className="text-amber-400">*</span>}
             </button>
@@ -1016,14 +1031,15 @@ export function CodeEditStudio(props: CodeEditStudioProps) {
               type="button"
               data-testid="studio-mode-extensions"
               onClick={() => onChangeMode('extensions')}
-              className={`min-h-[30px] md:min-h-[26px] px-2.5 rounded-sm text-xs font-medium flex items-center gap-1.5 transition-colors ${
+              className={`min-h-[30px] md:min-h-[26px] px-2 sm:px-2.5 rounded-sm text-xs font-medium flex items-center gap-1.5 transition-colors shrink-0 ${
                 mode === 'extensions'
                   ? 'bg-[#222a3a] text-white'
                   : 'text-neutral-400 hover:text-neutral-200'
               }`}
             >
-              <Blocks className="w-3.5 h-3.5" />
-              <span>Extensions</span>
+              <Blocks className="w-3.5 h-3.5 shrink-0" />
+              <span className="sm:hidden">Ext</span>
+              <span className="hidden sm:inline">Extensions</span>
             </button>
           </div>
         </div>
@@ -1046,6 +1062,37 @@ export function CodeEditStudio(props: CodeEditStudioProps) {
               <span className="font-mono-tabular">{connectedExtensions.length}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            data-testid="extensions-list-btn"
+            onClick={() => {
+              if (mode !== 'extensions') {
+                onChangeMode('extensions');
+                setShowExtensionsList(true);
+              } else {
+                setShowExtensionsList((v) => !v);
+              }
+              setShowExtMeta(false);
+              if (viewportMetrics.isMobile) {
+                setExplorerOpen(false);
+              }
+            }}
+            aria-label="Show extensions list"
+            aria-expanded={mode === 'extensions' && showExtensionsList}
+            title="Show Extensions List"
+            className={`min-h-[34px] md:min-h-[28px] px-2 rounded-sm text-[11px] font-medium border flex items-center gap-1 ${
+              mode === 'extensions' && showExtensionsList
+                ? 'bg-blue-600 border-blue-500 text-white'
+                : 'bg-[#171c28] border-white/10 text-neutral-200 hover:text-white hover:bg-[#222938]'
+            }`}
+          >
+            <List className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden xs:inline sm:inline">Ext List</span>
+            <span className="font-mono-tabular text-[10px] opacity-80">
+              {installedExtensions.length}
+            </span>
+          </button>
 
           <button
             type="button"
@@ -1089,6 +1136,8 @@ export function CodeEditStudio(props: CodeEditStudioProps) {
                   value={activeExt?.manifest.id ?? ''}
                   onChange={(e) => {
                     setCreatingNewExt(false);
+                    setShowExtMeta(false);
+                    setShowExtensionsList(false);
                     setSelectedExtId(e.target.value || null);
                     setExtActionStatus(null);
                   }}
@@ -1486,12 +1535,12 @@ export function CodeEditStudio(props: CodeEditStudioProps) {
             className={
               isMobile
                 ? 'absolute inset-y-0 left-0 w-72 max-w-[84vw] z-30 shadow-2xl'
-                : 'w-56 shrink-0 h-full'
+                : 'w-60 shrink-0 h-full'
             }
           >
             {mode === 'world' ? (
               <FileExplorerDrawer
-                title="World Files"
+                title="Files"
                 tree={worldTree}
                 folders={worldFolders}
                 entryFile={workspace.entryFile}
@@ -1509,7 +1558,7 @@ export function CodeEditStudio(props: CodeEditStudioProps) {
               />
             ) : currentExtDraft ? (
               <FileExplorerDrawer
-                title="Extension Files"
+                title="Files"
                 tree={extTree}
                 folders={extFolders}
                 entryFile={currentExtDraft.workspace.entry}
@@ -1596,8 +1645,169 @@ export function CodeEditStudio(props: CodeEditStudioProps) {
             </div>
           )}
 
-          {/* Extension Manifest & Version Inspector Sheet */}
-          {mode === 'extensions' && showExtMeta && currentExtDraft ? (
+          {/* Extensions List Drawer */}
+          {mode === 'extensions' && showExtensionsList ? (
+            <div
+              data-testid="extensions-list-drawer"
+              className="flex-1 overflow-y-auto p-3 sm:p-4 bg-[#0b0e15] space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-2.5">
+                <div>
+                  <h3 className="text-xs font-semibold text-white uppercase tracking-wider">
+                    Installed Extensions ({installedExtensions.length})
+                  </h3>
+                  <p className="text-[11px] text-neutral-400">
+                    Select an extension to edit its files, run/stop it independently, or connect it to the world.
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={startCreateNewExtension}
+                    className="min-h-[34px] md:min-h-[28px] px-2.5 rounded-sm bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>New</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => extImportRef.current?.click()}
+                    className="min-h-[34px] md:min-h-[28px] px-2.5 rounded-sm bg-[#171c28] hover:bg-[#222938] border border-white/10 text-xs text-neutral-200 flex items-center gap-1"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Import</span>
+                  </button>
+                  {currentExtDraft && (
+                    <button
+                      type="button"
+                      onClick={() => setShowExtensionsList(false)}
+                      className="min-h-[34px] md:min-h-[28px] px-2.5 rounded-sm bg-[#171c28] hover:bg-[#222938] border border-white/10 text-xs text-neutral-200"
+                    >
+                      Editor
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {installedExtensions.length === 0 ? (
+                <div className="py-10 text-center space-y-2.5">
+                  <Blocks className="w-7 h-7 text-neutral-500 mx-auto" />
+                  <p className="text-xs text-neutral-300 font-medium">No extensions installed yet</p>
+                  <p className="text-[11px] text-neutral-500">
+                    Create a new multi-file extension or import existing .js / .novera-ext.json files.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {installedExtensions.map((ext) => {
+                    const isSelected = !creatingNewExt && activeExt?.manifest.id === ext.manifest.id;
+                    const isRunning = ext.status === 'running' || ext.status === 'initializing';
+                    const isConnected = connectedExtensions.some((c) => c.id === ext.manifest.id);
+                    const st = formatExecutionStateLabel(ext.status);
+                    return (
+                      <div
+                        key={ext.manifest.id}
+                        className={`rounded-sm border p-2.5 space-y-2 ${
+                          isSelected
+                            ? 'bg-[#121826] border-blue-500/45'
+                            : 'bg-[#0f131c] border-white/[0.08]'
+                        }`}
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCreatingNewExt(false);
+                              setSelectedExtId(ext.manifest.id);
+                              setShowExtMeta(false);
+                              setShowExtensionsList(false);
+                              setExtActionStatus(null);
+                            }}
+                            className="text-left min-w-0 flex-1"
+                          >
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-semibold text-white truncate">
+                                {ext.manifest.name}
+                              </span>
+                              <span className="text-[11px] font-mono-tabular text-neutral-400">
+                                v{ext.manifest.version}
+                              </span>
+                              <span className={`text-[11px] font-mono-tabular font-semibold ${st.colorClass}`}>
+                                {st.label}
+                              </span>
+                            </div>
+                            <p className="text-[11px] font-mono-tabular text-neutral-500 truncate mt-0.5">
+                              {ext.manifest.id} · {Object.keys(ext.files).length} file(s)
+                            </p>
+                          </button>
+
+                          <div className="flex flex-wrap items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCreatingNewExt(false);
+                                setSelectedExtId(ext.manifest.id);
+                                setShowExtMeta(false);
+                                setShowExtensionsList(false);
+                              }}
+                              className="min-h-[32px] md:min-h-[26px] px-2.5 rounded-sm bg-[#1a2130] hover:bg-[#242e42] border border-white/10 text-[11px] font-medium text-neutral-100"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void (isRunning
+                                  ? onDisableExtension(ext.manifest.id)
+                                  : onActivateExtension(ext.manifest.id))
+                              }
+                              className={`min-h-[32px] md:min-h-[26px] px-2.5 rounded-sm text-[11px] font-semibold ${
+                                isRunning
+                                  ? 'bg-red-950/70 hover:bg-red-900/80 border border-red-500/35 text-red-100'
+                                  : 'bg-blue-600 hover:bg-blue-500 text-white'
+                              }`}
+                            >
+                              {isRunning ? 'Stop' : 'Run'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void (isConnected
+                                  ? onDisconnectExtension(ext.manifest.id)
+                                  : onConnectExtension(ext.manifest.id, false))
+                              }
+                              title={isConnected ? 'Disconnect from World' : 'Connect to World'}
+                              className={`min-h-[32px] md:min-h-[26px] px-2 rounded-sm border text-[11px] ${
+                                isConnected
+                                  ? 'bg-emerald-950/50 border-emerald-500/35 text-emerald-200'
+                                  : 'bg-[#171c28] border-white/10 text-neutral-300 hover:text-white'
+                              }`}
+                            >
+                              {isConnected ? 'Connected' : 'Connect'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void onRemoveExtension(ext.manifest.id)}
+                              aria-label={`Delete ${ext.manifest.name}`}
+                              className="min-h-[32px] min-w-[32px] md:min-h-[26px] md:min-w-[26px] rounded-sm bg-red-950/40 hover:bg-red-900/70 border border-red-500/25 text-red-200 flex items-center justify-center"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {ext.status === 'failed' && ext.errorMessage && (
+                          <p className="text-[11px] font-mono-tabular text-red-300 bg-red-950/40 border border-red-500/25 rounded-sm px-2 py-1 break-words">
+                            {ext.errorMessage}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : mode === 'extensions' && showExtMeta && currentExtDraft ? (
             <div className="flex-1 overflow-y-auto p-4 bg-[#0b0e15] space-y-4">
               <div className="flex items-center justify-between border-b border-white/[0.08] pb-2">
                 <h3 className="text-xs font-semibold text-white uppercase tracking-wider">

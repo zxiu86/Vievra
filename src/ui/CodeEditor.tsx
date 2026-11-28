@@ -22,15 +22,17 @@ interface CodeEditorProps {
 
 const PADDING_TOP = 12;
 const PADDING_X = 12;
-const PADDING_BOTTOM = 40;
+const PADDING_BOTTOM = 48;
 const OVERSCAN_LINES = 14;
 
 const TOUCH_SYMBOLS: Array<{ label: string; insert: string; title: string }> = [
   { label: 'Tab', insert: '  ', title: 'Insert 2 spaces' },
   { label: '{ }', insert: '{}', title: 'Insert braces' },
   { label: '( )', insert: '()', title: 'Insert parentheses' },
+  { label: '[ ]', insert: '[]', title: 'Insert brackets' },
   { label: '=>', insert: '=> ', title: 'Insert arrow function' },
   { label: ';', insert: ';', title: 'Insert semicolon' },
+  { label: '=', insert: ' = ', title: 'Insert equals' },
   { label: '.', insert: '.', title: 'Insert dot' },
   { label: "' '", insert: "''", title: 'Insert quotes' },
 ];
@@ -54,7 +56,10 @@ export const CodeEditor = memo(function CodeEditor({
   const perFileScrollMemoryRef = useRef<Map<string, { top: number; left: number }>>(new Map());
 
   const [isMobileSize, setIsMobileSize] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 768 : false,
+    typeof window !== 'undefined'
+      ? window.innerWidth < 768 ||
+        (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches)
+      : false,
   );
   const [viewportHeight, setViewportHeight] = useState<number>(420);
   const [scrollTop, setScrollTop] = useState<number>(0);
@@ -69,11 +74,16 @@ export const CodeEditor = memo(function CodeEditor({
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mq = window.matchMedia('(max-width: 767px)');
-    const sync = () => setIsMobileSize(mq.matches);
+    const mqWidth = window.matchMedia('(max-width: 767px)');
+    const mqCoarse = window.matchMedia('(pointer: coarse)');
+    const sync = () => setIsMobileSize(mqWidth.matches || mqCoarse.matches);
     sync();
-    mq.addEventListener('change', sync);
-    return () => mq.removeEventListener('change', sync);
+    mqWidth.addEventListener('change', sync);
+    mqCoarse.addEventListener('change', sync);
+    return () => {
+      mqWidth.removeEventListener('change', sync);
+      mqCoarse.removeEventListener('change', sync);
+    };
   }, []);
 
   useEffect(() => {
@@ -262,12 +272,21 @@ export const CodeEditor = memo(function CodeEditor({
       el.value = next;
       el.setSelectionRange(nextCaret, nextCaret);
       pendingSelectionRef.current = null;
+      isComposingRef.current = false;
       setDisplayValue(next);
       onChange(next);
       updateCursorFromSelection(next);
     },
     [onChange, updateCursorFromSelection],
   );
+
+  const focusEditor = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    if (document.activeElement !== el) {
+      el.focus({ preventScroll: true });
+    }
+  }, []);
 
   const gutterDigits = Math.max(2, String(lineIndex.lineCount).length);
   const gutterWidth = Math.max(40, gutterDigits * 9 + 18);
@@ -277,7 +296,7 @@ export const CodeEditor = memo(function CodeEditor({
       data-testid="code-editor-container"
       data-line-count={lineIndex.lineCount}
       data-rendered-lines={visibleLines.length}
-      className="flex-1 flex flex-col min-h-0 bg-[#090b10] overflow-hidden"
+      className="flex-1 flex flex-col min-h-[160px] bg-[#090b10] overflow-hidden"
     >
       {/* Slim Editor Status Strip */}
       <div
@@ -294,30 +313,34 @@ export const CodeEditor = memo(function CodeEditor({
             {lineIndex.lineCount}L · Ln {cursor.line}:{cursor.col}
           </span>
         </div>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => insertTextAtCursor('  ')}
-          className="min-h-[28px] px-2 rounded-sm bg-[#181d28] hover:bg-[#232a3a] border border-white/10 text-[11px] font-mono-tabular text-neutral-200 flex items-center gap-1 shrink-0"
-          title="Insert 2-space indent"
-        >
-          <Indent className="w-3 h-3" />
-          <span>Indent</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => insertTextAtCursor('  ')}
+            className="min-h-[28px] px-2 rounded-sm bg-[#181d28] hover:bg-[#232a3a] border border-white/10 text-[11px] font-mono-tabular text-neutral-200 flex items-center gap-1 shrink-0"
+            title="Insert 2-space indent"
+          >
+            <Indent className="w-3 h-3" />
+            <span>Indent</span>
+          </button>
+        </div>
       </div>
 
       {/* Virtualized Line Gutter + Single-Scroller Textarea + Synchronized Highlight Overlay */}
       <div className="flex-1 flex min-h-0 relative overflow-hidden">
-        {/* Line Number Gutter */}
+        {/* Line Number Gutter (tapping gutter focuses editor on touch devices) */}
         <div
           aria-hidden="true"
           data-testid="code-editor-gutter"
+          onClick={focusEditor}
           style={{
             width: `${gutterWidth}px`,
             fontSize: `${fontSize}px`,
             lineHeight: `${lineHeight}px`,
           }}
-          className="relative overflow-hidden select-none bg-[#0b0e14] border-r border-white/[0.06] shrink-0 font-mono-tabular"
+          className="relative overflow-hidden select-none bg-[#0b0e14] border-r border-white/[0.06] shrink-0 font-mono-tabular cursor-text"
         >
           <div
             ref={gutterInnerRef}
@@ -336,7 +359,10 @@ export const CodeEditor = memo(function CodeEditor({
         </div>
 
         {/* Code Viewport: Single native scroller (<textarea>) + non-interfering virtual highlight layer */}
-        <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden bg-[#090b10]">
+        <div
+          onClick={focusEditor}
+          className="relative flex-1 min-w-0 min-h-0 overflow-hidden bg-[#090b10]"
+        >
           {/* Virtualized Syntax Highlight Layer */}
           <div
             aria-hidden="true"
@@ -387,12 +413,15 @@ export const CodeEditor = memo(function CodeEditor({
             data-testid={testId}
             aria-label={`Code editor for ${fileName}`}
             defaultValue={value}
+            inputMode="text"
+            enterKeyHint="enter"
             onCompositionStart={() => {
               isComposingRef.current = true;
             }}
             onCompositionUpdate={(e) => {
               const nextVal = e.currentTarget.value;
               setDisplayValue(nextVal);
+              onChange(nextVal);
               handleScroll();
             }}
             onCompositionEnd={(e) => {
@@ -406,11 +435,19 @@ export const CodeEditor = memo(function CodeEditor({
             onChange={(e) => {
               const nextVal = e.currentTarget.value;
               setDisplayValue(nextVal);
-              if (!isComposingRef.current) {
-                onChange(nextVal);
-              }
+              onChange(nextVal);
               handleScroll();
               updateCursorFromSelection(nextVal);
+            }}
+            onBlur={() => {
+              if (isComposingRef.current) {
+                isComposingRef.current = false;
+                const el = textareaRef.current;
+                if (el) {
+                  setDisplayValue(el.value);
+                  onChange(el.value);
+                }
+              }
             }}
             onScroll={handleScroll}
             onKeyUp={() => updateCursorFromSelection()}
@@ -427,7 +464,7 @@ export const CodeEditor = memo(function CodeEditor({
               }
             }}
             spellCheck={false}
-            autoCapitalize="off"
+            autoCapitalize="none"
             autoComplete="off"
             autoCorrect="off"
             data-gramm="false"
@@ -445,14 +482,18 @@ export const CodeEditor = memo(function CodeEditor({
               fontFeatureSettings: '"liga" 0, "calt" 0',
               overscrollBehavior: 'contain',
               WebkitOverflowScrolling: 'touch',
+              WebkitTextFillColor: 'transparent',
+              color: 'transparent',
+              caretColor: '#ffffff',
+              touchAction: 'manipulation',
             }}
-            className="relative z-[2] block w-full h-full m-0 border-0 bg-transparent text-transparent caret-white whitespace-pre overflow-auto resize-none focus:outline-none selection:bg-blue-500/35"
+            className="absolute inset-0 z-[2] block w-full h-full m-0 border-0 bg-transparent caret-white whitespace-pre overflow-auto resize-none focus:outline-none selection:bg-blue-500/35"
           />
         </div>
       </div>
 
-      {/* Touch Quick-Symbol Accessory Strip on mobile/small viewports (never steals textarea focus) */}
-      {isMobileSize && kind === 'js' && (
+      {/* Touch Quick-Symbol Accessory Strip on mobile/touch viewports (never steals textarea focus) */}
+      {isMobileSize && (
         <div
           data-testid="mobile-code-accessory"
           className="h-10 px-2 bg-[#10141d] border-t border-white/[0.08] flex items-center gap-1.5 overflow-x-auto shrink-0"
@@ -466,11 +507,14 @@ export const CodeEditor = memo(function CodeEditor({
               onClick={() =>
                 insertTextAtCursor(
                   sym.insert,
-                  sym.insert === '{}' || sym.insert === '()' || sym.insert === "''",
+                  sym.insert === '{}' ||
+                    sym.insert === '()' ||
+                    sym.insert === '[]' ||
+                    sym.insert === "''",
                 )
               }
               title={sym.title}
-              className="min-h-[32px] px-2.5 rounded-sm bg-[#191f2c] active:bg-blue-600 border border-white/10 text-xs font-mono-tabular text-neutral-100 shrink-0"
+              className="min-h-[34px] px-2.5 rounded-sm bg-[#191f2c] active:bg-blue-600 border border-white/10 text-xs font-mono-tabular text-neutral-100 shrink-0"
             >
               {sym.label}
             </button>

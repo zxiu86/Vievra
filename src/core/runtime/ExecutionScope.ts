@@ -105,9 +105,11 @@ export class ExecutionScope {
 
   private aborted = false;
   private disposed = false;
+  private abortWaiters: Array<() => void> = [];
 
   private ownedRootObjects = new Set<THREE.Object3D>();
   private updateUnsubs: Array<() => void> = [];
+  private animationLoopUnsub: (() => void) | null = null;
   private customDisposers: Array<() => void> = [];
   private rafIds = new Set<number>();
   private timeoutIds = new Set<ReturnType<typeof setTimeout>>();
@@ -201,7 +203,24 @@ export class ExecutionScope {
   }
 
   markAbort(): void {
+    if (this.aborted) return;
     this.aborted = true;
+    const waiters = this.abortWaiters;
+    this.abortWaiters = [];
+    for (const resolve of waiters) {
+      try {
+        resolve();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  waitForAbort(): Promise<void> {
+    if (this.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.abortWaiters.push(resolve);
+    });
   }
 
   private createScopedThree(): typeof THREE {
@@ -442,9 +461,12 @@ export class ExecutionScope {
         if (prop === 'setAnimationLoop') {
           // Route user setAnimationLoop safely through onUpdate so Stop terminates it cleanly
           return (cb: ((time: number) => void) | null) => {
-            if (scope.aborted) return;
-            if (!cb) return;
-            scope.ctx.onUpdate((_dt, elapsed) => {
+            if (scope.animationLoopUnsub) {
+              scope.animationLoopUnsub();
+              scope.animationLoopUnsub = null;
+            }
+            if (scope.aborted || !cb) return;
+            scope.animationLoopUnsub = scope.ctx.onUpdate((_dt, elapsed) => {
               cb(elapsed * 1000);
             });
           };
@@ -650,13 +672,14 @@ export class ExecutionScope {
    * custom disposal callback, and scene object created by this execution.
    */
   dispose(options: { cleanupSceneObjects?: boolean } = {}): void {
-    this.aborted = true;
+    this.markAbort();
     if (this.disposed) return;
     this.disposed = true;
 
     const cleanupScene = options.cleanupSceneObjects ?? true;
 
     // 1. Stop viewport update callbacks owned by this execution
+    this.animationLoopUnsub = null;
     for (const unsub of this.updateUnsubs) {
       try {
         unsub();

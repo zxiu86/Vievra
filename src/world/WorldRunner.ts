@@ -265,10 +265,16 @@ export class WorldRuntimeManager {
       this.emitState();
 
       this.viewport.setActiveTaggingExtension(WORLD_RUNTIME_OWNER_ID);
-      await compiled.program.activate(scope.ctx, {
-        isAborted: () => scope.isAborted() || seq !== this.runSeq,
-        scopedGlobals: scope.scopedGlobals,
+      const activatePromise = Promise.resolve().then(() =>
+        compiled.program.activate(scope.ctx, {
+          isAborted: () => scope.isAborted() || seq !== this.runSeq,
+          scopedGlobals: scope.scopedGlobals,
+        }),
+      );
+      activatePromise.catch(() => {
+        // Prevent unhandled rejection if activate fails after stop/supersede won the race
       });
+      await Promise.race([activatePromise, scope.waitForAbort()]);
       this.viewport.setActiveTaggingExtension(null);
 
       if (seq !== this.runSeq || scope.isAborted()) {

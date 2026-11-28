@@ -155,10 +155,16 @@ export class ExtensionManager {
 
     try {
       this.viewport.setActiveTaggingExtension(id);
-      await compiled.module.activate(scope.ctx, {
-        isAborted: () => scope.isAborted() || seq !== entry.opSeq || this.entries.get(id) !== entry,
-        scopedGlobals: scope.scopedGlobals,
+      const activatePromise = Promise.resolve().then(() =>
+        compiled.module.activate(scope.ctx, {
+          isAborted: () => scope.isAborted() || seq !== entry.opSeq || this.entries.get(id) !== entry,
+          scopedGlobals: scope.scopedGlobals,
+        }),
+      );
+      activatePromise.catch(() => {
+        // Prevent unhandled rejection if activate rejects after disable/remove won the race
       });
+      await Promise.race([activatePromise, scope.waitForAbort()]);
       this.viewport.setActiveTaggingExtension(null);
 
       if (seq !== entry.opSeq || scope.isAborted() || this.entries.get(id) !== entry) {
