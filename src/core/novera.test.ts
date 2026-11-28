@@ -1020,6 +1020,142 @@ test('WorldRunner reports clear stage/file/line/parent errors and cancels supers
   await worldRuntime.stop();
 });
 
+test('SpatialOptimizer enforces eligibility exclusions, ancestor visibility, CullableGroup child movement, and shadow target tracking', () => {
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 2000);
+  camera.position.set(0, 10, 30);
+  camera.lookAt(0, 0, 0);
+  camera.updateMatrixWorld();
 
+  let rebuildCallbacks = 0;
+  const opt = new SpatialOptimizer(scene, null, () => {
+    rebuildCallbacks++;
+  });
 
+  // 1. Negative scale, custom onBeforeCompile, ShaderMaterial, frustumCulled=false, drawRange, groups must NOT batch
+  const baseGeo = new THREE.BoxGeometry(1, 1, 1);
+  const sharedMat = new THREE.MeshStandardMaterial({ color: 0x64748b });
+  for (let i = 0; i < 6; i++) {
+    const neg = new THREE.Mesh(baseGeo, sharedMat);
+    neg.scale.set(-1, 1, 1);
+    neg.position.set(i, 0, 0);
+    scene.add(neg);
 
+    const noCull = new THREE.Mesh(baseGeo, sharedMat);
+    noCull.frustumCulled = false;
+    noCull.position.set(i, 2, 0);
+    scene.add(noCull);
+  }
+
+  const customCompileMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8 });
+  customCompileMat.onBeforeCompile = () => {};
+  const shaderMat = new THREE.ShaderMaterial();
+  const drawRangeGeo = new THREE.BoxGeometry(1, 1, 1);
+  drawRangeGeo.setDrawRange(0, 12);
+  const morphGeo = new THREE.BoxGeometry(1, 1, 1);
+  morphGeo.morphAttributes.position = [morphGeo.attributes.position.clone()];
+
+  for (let i = 0; i < 6; i++) {
+    scene.add(new THREE.Mesh(new THREE.BoxGeometry(1 + i * 0.1, 1, 1), customCompileMat));
+    scene.add(new THREE.Mesh(new THREE.BoxGeometry(1 + i * 0.1, 1, 1), shaderMat));
+    scene.add(new THREE.Mesh(drawRangeGeo, sharedMat));
+    scene.add(new THREE.Mesh(morphGeo, sharedMat));
+  }
+
+  opt.scheduleRebuild(0);
+  assert.equal(rebuildCallbacks, 1);
+  assert.equal(opt.getStats().batchedSourceMeshes, 0);
+
+  // 2. Mixed geometries eligible for BatchedMesh disable sortObjects & perObjectFrustumCulled
+  const batchGroup = new THREE.Group();
+  const eligibleMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8 });
+  const batchMeshes: THREE.Mesh[] = [];
+  for (let i = 0; i < 6; i++) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(1 + i * 0.1, 1, 1), eligibleMat);
+    m.position.set(i * 2, 0, 0);
+    batchGroup.add(m);
+    batchMeshes.push(m);
+  }
+  scene.add(batchGroup);
+
+  // Separate layer meshes must not mix into the same batch
+  const layerMat = new THREE.MeshStandardMaterial({ color: 0xf43f5e });
+  for (let i = 0; i < 6; i++) {
+    const m = new THREE.Mesh(baseGeo, layerMat);
+    m.layers.set(i < 3 ? 0 : 1);
+    m.position.set(i * 2, 0, 5);
+    scene.add(m);
+  }
+
+  // Group with 4 distinct-material meshes far off-frustum, whose child moves into frustum locally
+  const farGroup = new THREE.Group();
+  farGroup.position.set(1000, 0, 0);
+  const farMeshes: THREE.Mesh[] = [];
+  for (let i = 0; i < 4; i++) {
+    const m = new THREE.Mesh(baseGeo, new THREE.MeshBasicMaterial({ color: 0x10b981 + i }));
+    m.position.set(i, 0, 0);
+    farGroup.add(m);
+    farMeshes.push(m);
+  }
+  scene.add(farGroup);
+
+  // Shadow light + target tracking
+  const sun = new THREE.DirectionalLight(0xffffff, 1);
+  sun.castShadow = true;
+  sun.position.set(10, 20, 10);
+  sun.target.position.set(0, 0, 0);
+  scene.add(sun);
+  scene.add(sun.target);
+
+  opt.rebuild();
+  assert.equal(opt.getStats().batchedProxies, 1);
+  assert.equal(opt.getStats().batchedSourceMeshes, 6);
+
+  const proxyGroup = scene.children.find((c) => c.name === '__NoveraSpatialProxyGroup') as THREE.Group;
+  const batchedProxy = proxyGroup.children.find(
+    (c) => (c as THREE.BatchedMesh).isBatchedMesh,
+  ) as THREE.BatchedMesh;
+  assert.ok(batchedProxy);
+  assert.equal(batchedProxy.sortObjects, false);
+  assert.equal(batchedProxy.perObjectFrustumCulled, false);
+
+  // Moving DirectionalLight.target must flag shadow update
+  assert.equal(opt.hasWatchedShadowCastersChanged(), false);
+  sun.target.position.set(5, 0, -5);
+  scene.updateMatrixWorld();
+  assert.equal(opt.hasWatchedShadowCastersChanged(), true);
+  assert.equal(opt.hasWatchedShadowCastersChanged(), false);
+
+  // Far offscreen group IS culled when untouched
+  opt.preRender(camera, true, true, 720);
+  assert.equal(farGroup.visible, false);
+  opt.postRender();
+  assert.equal(farGroup.visible, true);
+
+  // If a child inside farGroup moves into view locally, preRender must NOT cull farGroup with stale bounds
+  farMeshes[0].position.set(-1000, 0, 0);
+  scene.updateMatrixWorld();
+  opt.preRender(camera, true, true, 720);
+  assert.equal(farGroup.visible, true);
+  opt.postRender();
+
+  // Hiding ancestor batchGroup must invalidate the batch proxy instead of keeping hidden meshes rendered
+  batchGroup.visible = false;
+  opt.preRender(camera, true, true, 720);
+  assert.equal(batchedProxy.visible, false);
+  opt.postRender();
+
+  opt.dispose();
+});
+
+test('AdaptiveResolutionController updates levels cleanly when setMaxPixelRatio changes', () => {
+  const ctrl = new AdaptiveResolutionController(2.0, {
+    minPixelRatio: 0.75,
+    maxPixelRatio: 2.0,
+  });
+  assert.equal(ctrl.getPixelRatio(), 2.0);
+  const clamped = ctrl.setMaxPixelRatio(1.25);
+  assert.equal(clamped, 1.25);
+  assert.equal(ctrl.getPixelRatio(), 1.25);
+  assert.equal(ctrl.setMaxPixelRatio(1.25), null);
+});

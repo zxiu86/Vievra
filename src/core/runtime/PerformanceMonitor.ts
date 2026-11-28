@@ -58,6 +58,17 @@ export class AdaptiveResolutionController {
   private cooldownRemaining = 0;
   private config: AdaptiveResolutionConfig;
 
+  private rebuildLevels(minDpr: number, maxDpr: number): void {
+    const filtered = DEFAULT_LEVELS.filter((v) => v >= minDpr - 1e-4 && v <= maxDpr + 1e-4);
+    if (!filtered.some((v) => Math.abs(v - maxDpr) < 0.02)) {
+      filtered.unshift(Math.round(maxDpr * 100) / 100);
+    }
+    if (!filtered.some((v) => Math.abs(v - minDpr) < 0.02)) {
+      filtered.push(Math.round(minDpr * 100) / 100);
+    }
+    this.levels = Array.from(new Set(filtered)).sort((a, b) => b - a);
+  }
+
   constructor(initialPixelRatio: number, config: Partial<AdaptiveResolutionConfig> = {}) {
     const minDpr = config.minPixelRatio ?? 0.75;
     const maxDpr = Math.max(minDpr, config.maxPixelRatio ?? initialPixelRatio);
@@ -72,15 +83,34 @@ export class AdaptiveResolutionController {
       cooldownFrames: config.cooldownFrames ?? 45,
     };
 
-    const filtered = DEFAULT_LEVELS.filter((v) => v >= minDpr - 1e-4 && v <= maxDpr + 1e-4);
-    if (!filtered.some((v) => Math.abs(v - maxDpr) < 0.02)) {
-      filtered.unshift(Math.round(maxDpr * 100) / 100);
-    }
-    if (!filtered.some((v) => Math.abs(v - minDpr) < 0.02)) {
-      filtered.push(Math.round(minDpr * 100) / 100);
-    }
-    this.levels = Array.from(new Set(filtered)).sort((a, b) => b - a);
+    this.levels = [];
+    this.rebuildLevels(minDpr, maxDpr);
     this.currentIndex = 0;
+  }
+
+  setMaxPixelRatio(nextMaxPixelRatio: number): number | null {
+    const clampedMax = Math.max(this.config.minPixelRatio, nextMaxPixelRatio);
+    if (Math.abs(clampedMax - this.config.maxPixelRatio) < 0.01) {
+      return null;
+    }
+    const prevDpr = this.getPixelRatio();
+    this.config.maxPixelRatio = clampedMax;
+    this.rebuildLevels(this.config.minPixelRatio, clampedMax);
+    const target = Math.min(prevDpr, clampedMax);
+    let bestIdx = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < this.levels.length; i++) {
+      const diff = Math.abs(this.levels[i] - target);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    this.currentIndex = bestIdx;
+    this.slowStreak = 0;
+    this.fastStreak = 0;
+    const updated = this.getPixelRatio();
+    return Math.abs(updated - prevDpr) >= 0.01 ? updated : null;
   }
 
   getPixelRatio(): number {

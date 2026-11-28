@@ -5,10 +5,11 @@ const CELL_SIZE = 144;
 const MIN_INSTANCED_BATCH = 6;
 const INSTANCED_DIRECT_THRESHOLD = 12;
 const MIN_BATCHED_MESH = 6;
-const MAX_BATCH_VERTICES = 65536;
+const MAX_BATCH_VERTICES = 65535;
 const MAX_BATCH_INDICES = 196608;
 const MAX_BATCH_INSTANCES = 512;
 const MIN_GROUP_DESCENDANTS_FOR_CULL = 4;
+const MAX_UNBATCHED_GROUP_SNAPSHOTS = 64;
 const INCREMENTAL_SCAN_THRESHOLD = 2500;
 const SUBPIXEL_CULL_RADIUS_PX = 0.45;
 
@@ -34,17 +35,26 @@ interface ProxyBatch {
   invalidated: boolean;
 }
 
+interface UnbatchedDescendantSnapshot {
+  obj: THREE.Object3D;
+  matrixSnapshot: Float32Array;
+  childCount: number;
+}
+
 interface CullableGroupEntry {
   group: THREE.Group;
   worldBox: THREE.Box3;
   boundingSphere: THREE.Sphere;
   matrixSnapshot: Float32Array;
+  directChildCount: number;
   descendantCount: number;
+  unbatchedDescendants: UnbatchedDescendantSnapshot[];
 }
 
 interface ShadowWatcherEntry {
   obj: THREE.Object3D;
   matrixSnapshot: Float32Array;
+  visibleSnapshot: boolean;
 }
 
 export interface SpatialOptimizerStats {
@@ -69,14 +79,30 @@ function getGeometryAttributeSignature(geo: THREE.BufferGeometry): string | null
   const pos = geo.attributes.position;
   if (!pos) return null;
   const attrs = Object.keys(geo.attributes).sort();
+  const parts: string[] = [];
   for (const name of attrs) {
     const attr = geo.attributes[name];
     if (!attr || ('isInterleavedBufferAttribute' in attr && attr.isInterleavedBufferAttribute)) {
       return null;
     }
+    const bufAttr = attr as THREE.BufferAttribute;
+    const arrayType = bufAttr.array?.constructor?.name ?? 'unknown';
+    parts.push(`${name}:${bufAttr.itemSize}:${bufAttr.normalized ? 1 : 0}:${arrayType}`);
   }
   const hasIndex = geo.index !== null ? 'idx' : 'nonidx';
-  return `${hasIndex}:${attrs.join(',')}`;
+  return `${hasIndex}:${parts.join(',')}`;
+}
+
+function isBoxFinite(box: THREE.Box3 | null): boolean {
+  if (!box || box.isEmpty()) return false;
+  return (
+    Number.isFinite(box.min.x) &&
+    Number.isFinite(box.min.y) &&
+    Number.isFinite(box.min.z) &&
+    Number.isFinite(box.max.x) &&
+    Number.isFinite(box.max.y) &&
+    Number.isFinite(box.max.z)
+  );
 }
 
 function isMeshEligibleForStaticBatch(mesh: THREE.Mesh): boolean {
@@ -86,9 +112,18 @@ function isMeshEligibleForStaticBatch(mesh: THREE.Mesh): boolean {
   if ((mesh as THREE.Mesh & { isBatchedMesh?: boolean }).isBatchedMesh) return false;
   if (mesh.userData?.__noveraCoreHelper) return false;
   if (!mesh.visible) return false;
+  if (!mesh.frustumCulled) return false;
+
+  // Negative determinant matrices flip triangle winding; BatchedMesh / mixed InstancedMesh
+  // assumes consistent determinant sign without per-instance frontFaceCW flipping.
+  if (mesh.matrixWorld.determinantAffine() < 0) return false;
 
   const mat = mesh.material;
   if (!mat || Array.isArray(mat)) return false;
+  if ((mat as THREE.ShaderMaterial).isShaderMaterial || (mat as THREE.RawShaderMaterial).isRawShaderMaterial) {
+    return false;
+  }
+  if (mat.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile) return false;
   if (mat.transparent || mat.opacity < 1 || mat.alphaTest > 0) return false;
   if ('wireframe' in mat && (mat as THREE.MeshStandardMaterial).wireframe) return false;
   if (mesh.morphTargetInfluences && mesh.morphTargetInfluences.length > 0) return false;
@@ -97,6 +132,13 @@ function isMeshEligibleForStaticBatch(mesh: THREE.Mesh): boolean {
 
   const geo = mesh.geometry;
   if (!geo || !geo.isBufferGeometry || !geo.attributes.position) return false;
+  if (geo.drawRange && (geo.drawRange.start !== 0 || geo.drawRange.count !== Infinity)) return false;
+  if (geo.morphAttributes && Object.keys(geo.morphAttributes).length > 0) return false;
+  if (!geo.boundingBox) geo.computeBoundingBox();
+  if (!geo.boundingSphere) geo.computeBoundingSphere();
+  if (!isBoxFinite(geo.boundingBox) || !geo.boundingSphere || !Number.isFinite(geo.boundingSphere.radius)) {
+    return false;
+  }
 
   return true;
 }
@@ -202,6 +244,7 @@ export class SpatialOptimizer {
         void this.rebuildIncremental();
       } else {
         this.rebuild();
+        this.onRebuildComplete?.();
       }
       return;
     }
@@ -227,15 +270,23 @@ export class SpatialOptimizer {
     if (this.shadowWatchers.length === 0 || this.shadowWatchers.length > 64) {
       return this.shadowWatchers.length > 64;
     }
+    let changed = false;
     for (let i = 0; i < this.shadowWatchers.length; i++) {
       const w = this.shadowWatchers[i];
-      if (!w.obj.parent) return true;
+      if (!w.obj.parent) {
+        changed = true;
+        continue;
+      }
+      if (w.obj.visible !== w.visibleSnapshot) {
+        w.visibleSnapshot = w.obj.visible;
+        changed = true;
+      }
       if (!matricesEqual(w.obj.matrixWorld.elements, w.matrixSnapshot)) {
         w.matrixSnapshot.set(w.obj.matrixWorld.elements);
-        return true;
+        changed = true;
       }
     }
-    return false;
+    return changed;
   }
 
   rebuild(): void {
@@ -256,6 +307,14 @@ export class SpatialOptimizer {
     const seenGeos = new Set<THREE.BufferGeometry>();
     const seenTextures = new Set<THREE.Texture>();
     const candidateShadowMeshes: THREE.Mesh[] = [];
+    const seenShadowTargets = new Set<THREE.Object3D>();
+    const rawGroupEntries: Array<{
+      group: THREE.Group;
+      worldBox: THREE.Box3;
+      boundingSphere: THREE.Sphere;
+      descendantCount: number;
+      descendantMeshes: THREE.Mesh[];
+    }> = [];
 
     for (const rootChild of this.scene.children) {
       if (rootChild.userData?.__noveraCoreHelper) continue;
@@ -265,6 +324,8 @@ export class SpatialOptimizer {
         seenGeos,
         seenTextures,
         candidateShadowMeshes,
+        seenShadowTargets,
+        rawGroupEntries,
       );
     }
 
@@ -286,11 +347,41 @@ export class SpatialOptimizer {
       }
     }
 
+    for (const raw of rawGroupEntries) {
+      const unbatchedDescendants: UnbatchedDescendantSnapshot[] = [];
+      let tooManyUnbatched = false;
+      for (const m of raw.descendantMeshes) {
+        if (!batchedMeshesSet.has(m)) {
+          if (unbatchedDescendants.length >= MAX_UNBATCHED_GROUP_SNAPSHOTS) {
+            tooManyUnbatched = true;
+            break;
+          }
+          unbatchedDescendants.push({
+            obj: m,
+            matrixSnapshot: new Float32Array(m.matrixWorld.elements),
+            childCount: m.children.length,
+          });
+        }
+      }
+      if (!tooManyUnbatched) {
+        this.cullableGroups.push({
+          group: raw.group,
+          worldBox: raw.worldBox,
+          boundingSphere: raw.boundingSphere,
+          matrixSnapshot: new Float32Array(raw.group.matrixWorld.elements),
+          directChildCount: raw.group.children.length,
+          descendantCount: raw.descendantCount,
+          unbatchedDescendants,
+        });
+      }
+    }
+
     for (const m of candidateShadowMeshes) {
       if (!batchedMeshesSet.has(m)) {
         this.shadowWatchers.push({
           obj: m,
           matrixSnapshot: new Float32Array(m.matrixWorld.elements),
+          visibleSnapshot: m.visible,
         });
       }
     }
@@ -360,13 +451,23 @@ export class SpatialOptimizer {
     if (stale()) return;
 
     const nextBatches: ProxyBatch[] = [];
-    const nextCullableGroups: CullableGroupEntry[] = [];
     const nextLodNodes: THREE.LOD[] = [];
     const nextSpatialCells = new Map<string, number>();
     const eligibleByCellAndGeo = new Map<string, THREE.Mesh[]>();
-    const subtreeStats = new Map<THREE.Object3D, { meshCount: number; hasDynamicOrLight: boolean }>();
+    const subtreeStats = new Map<
+      THREE.Object3D,
+      { meshCount: number; hasDynamicOrLight: boolean; meshes: THREE.Mesh[] }
+    >();
     const nextShadowWatchers: ShadowWatcherEntry[] = [];
+    const seenShadowTargets = new Set<THREE.Object3D>();
     const candidateShadowMeshes: THREE.Mesh[] = [];
+    const rawGroupEntries: Array<{
+      group: THREE.Group;
+      worldBox: THREE.Box3;
+      boundingSphere: THREE.Sphere;
+      descendantCount: number;
+      descendantMeshes: THREE.Mesh[];
+    }> = [];
     const seenGeos = new Set<THREE.BufferGeometry>();
     const seenTextures = new Set<THREE.Texture>();
     let nextActiveObjects = 0;
@@ -384,6 +485,7 @@ export class SpatialOptimizer {
           isLOD?: boolean;
           geometry?: THREE.BufferGeometry;
           material?: THREE.Material | THREE.Material[];
+          target?: THREE.Object3D;
         };
 
         if (node.visible && (anyNode.isMesh || anyNode.isLight || anyNode.isPoints || anyNode.isLine)) {
@@ -393,28 +495,42 @@ export class SpatialOptimizer {
           nextShadowWatchers.push({
             obj: node,
             matrixSnapshot: new Float32Array(node.matrixWorld.elements),
+            visibleSnapshot: node.visible,
           });
+          if (anyNode.target && !seenShadowTargets.has(anyNode.target)) {
+            seenShadowTargets.add(anyNode.target);
+            nextShadowWatchers.push({
+              obj: anyNode.target,
+              matrixSnapshot: new Float32Array(anyNode.target.matrixWorld.elements),
+              visibleSnapshot: anyNode.target.visible,
+            });
+          }
         }
         if (anyNode.geometry) seenGeos.add(anyNode.geometry);
         if (anyNode.material) collectMaterialTextures(anyNode.material, seenTextures);
 
         if (anyNode.isLOD) {
           nextLodNodes.push(node as THREE.LOD);
-          subtreeStats.set(node, { meshCount: 0, hasDynamicOrLight: true });
+          subtreeStats.set(node, { meshCount: 0, hasDynamicOrLight: true, meshes: [] });
           return;
         }
         if (anyNode.isLight || anyNode.isCamera || anyNode.isSkinnedMesh) {
-          subtreeStats.set(node, { meshCount: 0, hasDynamicOrLight: true });
+          subtreeStats.set(node, { meshCount: 0, hasDynamicOrLight: true, meshes: [] });
           return;
         }
 
         let meshCount = 0;
-        let hasDynamicOrLight = false;
+        let hasDynamicOrLight = !node.frustumCulled;
+        const meshes: THREE.Mesh[] = [];
 
         if (anyNode.isMesh) {
           const mesh = node as THREE.Mesh;
           meshCount = 1;
+          meshes.push(mesh);
           if (mesh.castShadow) candidateShadowMeshes.push(mesh);
+          if (this.dynamicExcluded.has(mesh.uuid)) {
+            hasDynamicOrLight = true;
+          }
           if (mesh.geometry) {
             if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
             if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
@@ -429,7 +545,7 @@ export class SpatialOptimizer {
             nextSpatialCells.set(cellKey, (nextSpatialCells.get(cellKey) ?? 0) + 1);
 
             const mat = mesh.material as THREE.Material;
-            const geoKey = `${cellKey}|${mesh.geometry.uuid}|${mat.uuid}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}|${mesh.renderOrder}`;
+            const geoKey = `${cellKey}|${mesh.geometry.uuid}|${mat.uuid}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}|${mesh.renderOrder}|${mesh.layers.mask}`;
             let list = eligibleByCellAndGeo.get(geoKey);
             if (!list) {
               list = [];
@@ -444,6 +560,9 @@ export class SpatialOptimizer {
           if (st) {
             meshCount += st.meshCount;
             if (st.hasDynamicOrLight) hasDynamicOrLight = true;
+            if (!hasDynamicOrLight && st.meshes.length > 0) {
+              for (let k = 0; k < st.meshes.length; k++) meshes.push(st.meshes[k]);
+            }
             subtreeStats.delete(child);
           }
         }
@@ -455,20 +574,24 @@ export class SpatialOptimizer {
           meshCount >= MIN_GROUP_DESCENDANTS_FOR_CULL
         ) {
           _box3.setFromObject(node);
-          if (!_box3.isEmpty()) {
+          if (isBoxFinite(_box3)) {
             const worldBox = _box3.clone();
             const boundingSphere = worldBox.getBoundingSphere(new THREE.Sphere());
-            nextCullableGroups.push({
+            rawGroupEntries.push({
               group: node as THREE.Group,
               worldBox,
               boundingSphere,
-              matrixSnapshot: new Float32Array(node.matrixWorld.elements),
               descendantCount: meshCount,
+              descendantMeshes: meshes,
             });
           }
         }
 
-        subtreeStats.set(node, { meshCount, hasDynamicOrLight });
+        subtreeStats.set(node, {
+          meshCount,
+          hasDynamicOrLight,
+          meshes: hasDynamicOrLight ? [] : meshes,
+        });
       },
       {
         fastThreshold: 128,
@@ -537,11 +660,42 @@ export class SpatialOptimizer {
       return;
     }
 
+    const nextCullableGroups: CullableGroupEntry[] = [];
+    for (const raw of rawGroupEntries) {
+      const unbatchedDescendants: UnbatchedDescendantSnapshot[] = [];
+      let tooManyUnbatched = false;
+      for (const m of raw.descendantMeshes) {
+        if (!batchedSet.has(m)) {
+          if (unbatchedDescendants.length >= MAX_UNBATCHED_GROUP_SNAPSHOTS) {
+            tooManyUnbatched = true;
+            break;
+          }
+          unbatchedDescendants.push({
+            obj: m,
+            matrixSnapshot: new Float32Array(m.matrixWorld.elements),
+            childCount: m.children.length,
+          });
+        }
+      }
+      if (!tooManyUnbatched) {
+        nextCullableGroups.push({
+          group: raw.group,
+          worldBox: raw.worldBox,
+          boundingSphere: raw.boundingSphere,
+          matrixSnapshot: new Float32Array(raw.group.matrixWorld.elements),
+          directChildCount: raw.group.children.length,
+          descendantCount: raw.descendantCount,
+          unbatchedDescendants,
+        });
+      }
+    }
+
     for (const m of candidateShadowMeshes) {
       if (!batchedSet.has(m)) {
         nextShadowWatchers.push({
           obj: m,
           matrixSnapshot: new Float32Array(m.matrixWorld.elements),
+          visibleSnapshot: m.visible,
         });
       }
     }
@@ -572,7 +726,7 @@ export class SpatialOptimizer {
       const sig = getGeometryAttributeSignature(m.geometry);
       if (!sig) continue;
       const mat = m.material as THREE.Material;
-      const matKey = `${cellKey}|${mat.uuid}|${m.castShadow ? 1 : 0}|${m.receiveShadow ? 1 : 0}|${m.renderOrder}|${sig}`;
+      const matKey = `${cellKey}|${mat.uuid}|${m.castShadow ? 1 : 0}|${m.receiveShadow ? 1 : 0}|${m.renderOrder}|${m.layers.mask}|${sig}`;
       let arr = leftoversByCellAndMat.get(matKey);
       if (!arr) {
         arr = [];
@@ -614,6 +768,7 @@ export class SpatialOptimizer {
     instMesh.castShadow = first.castShadow;
     instMesh.receiveShadow = first.receiveShadow;
     instMesh.renderOrder = first.renderOrder;
+    instMesh.layers.mask = first.layers.mask;
     instMesh.frustumCulled = true;
 
     const sources: TrackedSourceMesh[] = new Array(meshes.length);
@@ -660,9 +815,17 @@ export class SpatialOptimizer {
     seenGeos: Set<THREE.BufferGeometry>,
     seenTextures: Set<THREE.Texture>,
     candidateShadowMeshes: THREE.Mesh[],
-  ): { meshCount: number; hasDynamicOrLight: boolean } {
+    seenShadowTargets: Set<THREE.Object3D>,
+    rawGroupEntries: Array<{
+      group: THREE.Group;
+      worldBox: THREE.Box3;
+      boundingSphere: THREE.Sphere;
+      descendantCount: number;
+      descendantMeshes: THREE.Mesh[];
+    }>,
+  ): { meshCount: number; hasDynamicOrLight: boolean; meshes: THREE.Mesh[] } {
     if (node.userData?.__noveraCoreHelper) {
-      return { meshCount: 0, hasDynamicOrLight: true };
+      return { meshCount: 0, hasDynamicOrLight: true, meshes: [] };
     }
 
     const anyNode = node as THREE.Object3D & {
@@ -675,6 +838,7 @@ export class SpatialOptimizer {
       isLOD?: boolean;
       geometry?: THREE.BufferGeometry;
       material?: THREE.Material | THREE.Material[];
+      target?: THREE.Object3D;
     };
 
     if (node.visible && (anyNode.isMesh || anyNode.isLight || anyNode.isPoints || anyNode.isLine)) {
@@ -686,7 +850,7 @@ export class SpatialOptimizer {
     // Never merge or batch children inside a THREE.LOD node — preserve native LOD switching
     if (anyNode.isLOD) {
       this.lodNodes.push(node as THREE.LOD);
-      return { meshCount: 0, hasDynamicOrLight: true };
+      return { meshCount: 0, hasDynamicOrLight: true, meshes: [] };
     }
 
     if (anyNode.isLight || anyNode.isCamera || anyNode.isSkinnedMesh) {
@@ -694,18 +858,32 @@ export class SpatialOptimizer {
         this.shadowWatchers.push({
           obj: node,
           matrixSnapshot: new Float32Array(node.matrixWorld.elements),
+          visibleSnapshot: node.visible,
         });
+        if (anyNode.target && !seenShadowTargets.has(anyNode.target)) {
+          seenShadowTargets.add(anyNode.target);
+          this.shadowWatchers.push({
+            obj: anyNode.target,
+            matrixSnapshot: new Float32Array(anyNode.target.matrixWorld.elements),
+            visibleSnapshot: anyNode.target.visible,
+          });
+        }
       }
-      return { meshCount: 0, hasDynamicOrLight: true };
+      return { meshCount: 0, hasDynamicOrLight: true, meshes: [] };
     }
 
     let meshCount = 0;
-    let hasDynamicOrLight = false;
+    let hasDynamicOrLight = !node.frustumCulled;
+    const meshes: THREE.Mesh[] = [];
 
     if (anyNode.isMesh) {
       const mesh = node as THREE.Mesh;
       meshCount = 1;
+      meshes.push(mesh);
       if (mesh.castShadow) candidateShadowMeshes.push(mesh);
+      if (this.dynamicExcluded.has(mesh.uuid)) {
+        hasDynamicOrLight = true;
+      }
 
       if (mesh.geometry) {
         if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
@@ -722,7 +900,7 @@ export class SpatialOptimizer {
         this.spatialCells.set(cellKey, (this.spatialCells.get(cellKey) ?? 0) + 1);
 
         const mat = mesh.material as THREE.Material;
-        const geoKey = `${cellKey}|${mesh.geometry.uuid}|${mat.uuid}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}|${mesh.renderOrder}`;
+        const geoKey = `${cellKey}|${mesh.geometry.uuid}|${mat.uuid}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}|${mesh.renderOrder}|${mesh.layers.mask}`;
         let list = eligibleByCellAndGeo.get(geoKey);
         if (!list) {
           list = [];
@@ -739,9 +917,14 @@ export class SpatialOptimizer {
         seenGeos,
         seenTextures,
         candidateShadowMeshes,
+        seenShadowTargets,
+        rawGroupEntries,
       );
       meshCount += res.meshCount;
       if (res.hasDynamicOrLight) hasDynamicOrLight = true;
+      if (!hasDynamicOrLight && res.meshes.length > 0) {
+        for (let k = 0; k < res.meshes.length; k++) meshes.push(res.meshes[k]);
+      }
     }
 
     if (
@@ -751,20 +934,20 @@ export class SpatialOptimizer {
       meshCount >= MIN_GROUP_DESCENDANTS_FOR_CULL
     ) {
       _box3.setFromObject(node);
-      if (!_box3.isEmpty()) {
+      if (isBoxFinite(_box3)) {
         const worldBox = _box3.clone();
         const boundingSphere = worldBox.getBoundingSphere(new THREE.Sphere());
-        this.cullableGroups.push({
+        rawGroupEntries.push({
           group: node as THREE.Group,
           worldBox,
           boundingSphere,
-          matrixSnapshot: new Float32Array(node.matrixWorld.elements),
           descendantCount: meshCount,
+          descendantMeshes: meshes,
         });
       }
     }
 
-    return { meshCount, hasDynamicOrLight };
+    return { meshCount, hasDynamicOrLight, meshes: hasDynamicOrLight ? [] : meshes };
   }
 
   private createBatchedMeshChunks(
@@ -816,7 +999,13 @@ export class SpatialOptimizer {
         batched.castShadow = first.castShadow;
         batched.receiveShadow = first.receiveShadow;
         batched.renderOrder = first.renderOrder;
+        batched.layers.mask = first.layers.mask;
         batched.frustumCulled = true;
+        // Static opaque spatial cells are already frustum-culled at the cell level in preRender().
+        // Disabling per-frame BatchedMesh sorting & per-instance frustum culling avoids re-uploading
+        // the R32UI _indirectTexture twice per shadow/render frame during continuous camera motion.
+        batched.sortObjects = false;
+        batched.perObjectFrustumCulled = false;
 
         const geoIdMap = new Map<string, number>();
         const sources: TrackedSourceMesh[] = new Array(chunk.length);
@@ -904,12 +1093,102 @@ export class SpatialOptimizer {
       _frustum.setFromProjectionMatrix(_projScreenMatrix);
     }
 
-    // 1. Hierarchical group frustum & sub-pixel relevance culling (squared distance, zero Math.sqrt)
-    if (allowGroupFrustumCull && this.cullableGroups.length > 0) {
+    // 1. Validate & activate static InstancedMesh / BatchedMesh proxies first so any dynamic
+    //    descendant mutations also protect parent CullableGroups from stale-bounds culling.
+    let anyBatchInvalidated = false;
+    if (!allowBatching || this.batches.length === 0) {
+      this.proxyGroup.visible = false;
+    } else {
+      let activeBatchCount = 0;
+      for (let b = 0; b < this.batches.length; b++) {
+        const batch = this.batches[b];
+        if (batch.invalidated) {
+          batch.proxy.visible = false;
+          anyBatchInvalidated = true;
+          continue;
+        }
+
+        let valid = true;
+        for (let s = 0; s < batch.sources.length; s++) {
+          const src = batch.sources[s];
+          const m = src.mesh;
+          if (
+            !m.parent ||
+            !m.frustumCulled ||
+            !hasVisibleAncestorChain(m) ||
+            m.material !== src.expectedMaterial ||
+            m.geometry !== src.expectedGeometry ||
+            !matricesEqual(m.matrixWorld.elements, src.matrixSnapshot)
+          ) {
+            this.dynamicExcluded.add(m.uuid);
+            valid = false;
+            break;
+          }
+        }
+
+        if (!valid) {
+          batch.invalidated = true;
+          batch.proxy.visible = false;
+          anyBatchInvalidated = true;
+          this.scheduleRebuild(120);
+          continue;
+        }
+
+        let proxyVisible = true;
+        if (allowGroupFrustumCull && !batch.worldBox.isEmpty()) {
+          if (!_frustum.intersectsBox(batch.worldBox)) {
+            proxyVisible = false;
+          } else if (invSubpixelFactorSq > 0 && batch.boundingSphere.radius > 0) {
+            const r = batch.boundingSphere.radius;
+            const distSq = camera.position.distanceToSquared(batch.boundingSphere.center);
+            if (distSq > r * r * 16 && distSq > r * r * invSubpixelFactorSq) {
+              proxyVisible = false;
+            }
+          }
+        }
+
+        batch.proxy.visible = proxyVisible;
+        if (proxyVisible) {
+          activeBatchCount++;
+        }
+        for (let s = 0; s < batch.sources.length; s++) {
+          const m = batch.sources[s].mesh;
+          m.visible = false;
+          this.temporarilyHidden.push(m);
+        }
+      }
+
+      this.proxyGroup.visible = activeBatchCount > 0;
+    }
+
+    // 2. Hierarchical group frustum & sub-pixel relevance culling (squared distance, zero Math.sqrt)
+    if (allowGroupFrustumCull && !anyBatchInvalidated && this.cullableGroups.length > 0) {
       for (let i = 0; i < this.cullableGroups.length; i++) {
         const entry = this.cullableGroups[i];
-        if (!entry.group.visible || !entry.group.parent) continue;
+        if (!entry.group.parent || !hasVisibleAncestorChain(entry.group)) continue;
+        if (entry.group.children.length !== entry.directChildCount) {
+          this.scheduleRebuild(120);
+          continue;
+        }
         if (!matricesEqual(entry.group.matrixWorld.elements, entry.matrixSnapshot)) continue;
+
+        let descendantMoved = false;
+        for (let d = 0; d < entry.unbatchedDescendants.length; d++) {
+          const desc = entry.unbatchedDescendants[d];
+          if (
+            !desc.obj.parent ||
+            !desc.obj.frustumCulled ||
+            desc.obj.children.length !== desc.childCount ||
+            !matricesEqual(desc.obj.matrixWorld.elements, desc.matrixSnapshot)
+          ) {
+            descendantMoved = true;
+            break;
+          }
+        }
+        if (descendantMoved) {
+          this.scheduleRebuild(120);
+          continue;
+        }
 
         let culled = !_frustum.intersectsBox(entry.worldBox);
         if (!culled && invSubpixelFactorSq > 0 && entry.boundingSphere.radius > 0) {
@@ -927,70 +1206,6 @@ export class SpatialOptimizer {
         }
       }
     }
-
-    // 2. Activate static InstancedMesh / BatchedMesh proxies when verified unchanged
-    if (!allowBatching || this.batches.length === 0) {
-      this.proxyGroup.visible = false;
-      return;
-    }
-
-    let activeBatchCount = 0;
-    for (let b = 0; b < this.batches.length; b++) {
-      const batch = this.batches[b];
-      if (batch.invalidated) {
-        batch.proxy.visible = false;
-        continue;
-      }
-
-      let valid = true;
-      for (let s = 0; s < batch.sources.length; s++) {
-        const src = batch.sources[s];
-        const m = src.mesh;
-        if (
-          !m.parent ||
-          !m.visible ||
-          m.material !== src.expectedMaterial ||
-          m.geometry !== src.expectedGeometry ||
-          !matricesEqual(m.matrixWorld.elements, src.matrixSnapshot)
-        ) {
-          this.dynamicExcluded.add(m.uuid);
-          valid = false;
-          break;
-        }
-      }
-
-      if (!valid) {
-        batch.invalidated = true;
-        batch.proxy.visible = false;
-        this.scheduleRebuild(120);
-        continue;
-      }
-
-      let proxyVisible = true;
-      if (allowGroupFrustumCull && !batch.worldBox.isEmpty()) {
-        if (!_frustum.intersectsBox(batch.worldBox)) {
-          proxyVisible = false;
-        } else if (invSubpixelFactorSq > 0 && batch.boundingSphere.radius > 0) {
-          const r = batch.boundingSphere.radius;
-          const distSq = camera.position.distanceToSquared(batch.boundingSphere.center);
-          if (distSq > r * r * 16 && distSq > r * r * invSubpixelFactorSq) {
-            proxyVisible = false;
-          }
-        }
-      }
-
-      batch.proxy.visible = proxyVisible;
-      if (proxyVisible) {
-        activeBatchCount++;
-      }
-      for (let s = 0; s < batch.sources.length; s++) {
-        const m = batch.sources[s].mesh;
-        m.visible = false;
-        this.temporarilyHidden.push(m);
-      }
-    }
-
-    this.proxyGroup.visible = activeBatchCount > 0;
   }
 
   postRender(): void {

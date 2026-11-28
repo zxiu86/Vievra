@@ -323,6 +323,16 @@ export class WorldRuntimeManager {
       this.activeChildTagger = null;
     }
 
+    if (this.restoreLoadingHooks) {
+      this.restoreLoadingHooks();
+      this.restoreLoadingHooks = null;
+    }
+
+    if (this.restoreUrlModifier) {
+      this.restoreUrlModifier();
+      this.restoreUrlModifier = null;
+    }
+
     if (this.compiled) {
       try {
         await this.compiled.deactivate?.();
@@ -346,16 +356,6 @@ export class WorldRuntimeManager {
       }
     }
     this.disposers = [];
-
-    if (this.restoreLoadingHooks) {
-      this.restoreLoadingHooks();
-      this.restoreLoadingHooks = null;
-    }
-
-    if (this.restoreUrlModifier) {
-      this.restoreUrlModifier();
-      this.restoreUrlModifier = null;
-    }
 
     // Remove & dispose objects created by the world's previous script run, leaving extension objects untouched
     const toRemove = this.viewport.scene.children.filter(
